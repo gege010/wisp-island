@@ -20,3 +20,5 @@ pub const AMBER: Color = (255, 186, 92, 255);
 pub const RED: Color = (255, 92, 82, 255);
 pub const BLUE: Color = (128, 170, 255, 255);
 pub const LILAC: Color = (176, 160, 255, 255);
+/// The coral of Claude's own logo, a little lighter for the dark island.
+pub const CLAUDE: Color = (226, 132, 100, 255);

@@ -53,6 +53,10 @@ pub enum Icon {
     Lyrics,
     Calendar,
     Drop,
+    Claude,
+    Codex,
+    Gemini,
+    Cursor,
 }
 
 pub fn draw(c: &mut Canvas, icon: Icon, cx: f32, cy: f32, size: f32, col: Color) {
@@ -332,6 +336,15 @@ pub fn draw(c: &mut Canvas, icon: Icon, cx: f32, cy: f32, size: f32, col: Color)
             }
             c.circle(m.0, m.1, 1.1 * u, col);
         }
+        Icon::Claude | Icon::Codex | Icon::Gemini | Icon::Cursor => {
+            let d = match icon {
+                Icon::Claude => crate::logos::CLAUDE,
+                Icon::Codex => crate::logos::CODEX,
+                Icon::Gemini => crate::logos::GEMINI,
+                _ => crate::logos::CURSOR,
+            };
+            outline(c, d, cx, cy, size, col);
+        }
         Icon::Sparkle => {
             c.polygon(&[p(8.0, 1.5), p(9.6, 6.4), p(14.5, 8.0), p(9.6, 9.6), p(8.0, 14.5), p(6.4, 9.6), p(1.5, 8.0), p(6.4, 6.4)], col);
         }
@@ -343,6 +356,33 @@ pub fn draw(c: &mut Canvas, icon: Icon, cx: f32, cy: f32, size: f32, col: Color)
             c.line(&[p(4.5, 8.8), p(9.0, 8.8)], w * 0.9, col);
         }
     }
+}
+
+/// Fills an outline from `logos`: absolute M, L, Q, C and Z in a 24 unit box.
+fn outline(c: &mut Canvas, d: &str, cx: f32, cy: f32, size: f32, col: Color) {
+    let u = size / 24.0;
+    c.path_fill(|pb| {
+        let cmd = |ch: char| ch.is_ascii_uppercase();
+        let mut rest = d;
+        while let Some(op) = rest.chars().next() {
+            let body = &rest[1..];
+            let end = body.find(cmd).unwrap_or(body.len());
+            let mut n = [0f32; 6];
+            for (slot, v) in n.iter_mut().zip(body[..end].split(' ')) {
+                *slot = v.parse().unwrap_or(0.0);
+            }
+            let p = |i: usize| (cx + (n[i] - 12.0) * u, cy + (n[i + 1] - 12.0) * u);
+            let (a, b, e) = (p(0), p(2), p(4));
+            match op {
+                'M' => pb.move_to(a.0, a.1),
+                'L' => pb.line_to(a.0, a.1),
+                'Q' => pb.quad_to(a.0, a.1, b.0, b.1),
+                'C' => pb.cubic_to(a.0, a.1, b.0, b.1, e.0, e.1),
+                _ => pb.close(),
+            }
+            rest = &body[end..];
+        }
+    }, col);
 }
 
 /// The Wisp mark: three rising strokes like a wisp of air.

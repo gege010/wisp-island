@@ -7,8 +7,8 @@
 //! has to be converted or copied. `bgra` is the one place that swaps colours.
 
 use tiny_skia::{
-    FillRule, FilterQuality, IntSize, LineCap, LineJoin, Paint, PathBuilder,
-    Pattern, Pixmap, PixmapMut, SpreadMode, Stroke, Transform,
+    FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Paint, PathBuilder,
+    Pattern, Pixmap, PixmapMut, Point, RadialGradient, Shader, SpreadMode, Stroke, Transform,
 };
 
 use crate::text::{Align, Clip, Text, Weight};
@@ -133,6 +133,29 @@ impl<'a> Canvas<'a> {
         }
         if let Some(p) = rrect_path(x, y, w, h, r) {
             self.pm.fill_path(&p, &paint(c), FillRule::Winding, self.t(), None);
+        }
+    }
+
+    /// A rounded box that fades from `from` at x0 to `to` at x1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fade_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, x0: f32, x1: f32, stops: &[(f32, Color)]) {
+        let stops = stops.iter().map(|&(at, c)| GradientStop::new(at, bgra(c))).collect();
+        let shader = LinearGradient::new(Point::from_xy(x0, y), Point::from_xy(x1, y), stops, SpreadMode::Pad, Transform::identity());
+        self.shaded(x, y, w, h, r, shader);
+    }
+
+    /// The part of a light around (cx, cy) that falls inside a rounded box.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glow_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, cx: f32, cy: f32, radius: f32, c: Color) {
+        let at = Point::from_xy(cx, cy);
+        let stops = vec![GradientStop::new(0.0, bgra(c)), GradientStop::new(0.4, bgra(with_alpha(c, 0.38))), GradientStop::new(1.0, bgra(with_alpha(c, 0.0)))];
+        self.shaded(x, y, w, h, r, RadialGradient::new(at, at, radius, stops, SpreadMode::Pad, Transform::identity()));
+    }
+
+    fn shaded(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, shader: Option<Shader>) {
+        if let (Some(p), Some(shader)) = (rrect_path(x, y, w, h, r), shader) {
+            let paint = Paint { shader, anti_alias: true, ..Paint::default() };
+            self.pm.fill_path(&p, &paint, FillRule::Winding, self.t(), None);
         }
     }
 

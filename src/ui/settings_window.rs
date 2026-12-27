@@ -9,7 +9,7 @@ use tiny_skia::Pixmap;
 use crate::config::{Settings, Shape};
 use crate::gfx::{Canvas, Color, rect_contains};
 use crate::icons::{self, Icon};
-use crate::island::model::{Action, Hit, Setting, l};
+use crate::island::model::{Action, Hit, Setting, l, Voice};
 use crate::text::{Align, Text, Weight};
 use crate::theme::WHITE;
 
@@ -129,6 +129,12 @@ pub enum WinAction {
     Alert(u8),
     VoiceModel(String),
     VoiceLanguage(String),
+    VoiceKeys(String),
+    /// Try voice typing here, or finish the try.
+    VoiceTry,
+    VoiceDownload,
+    MicSettings,
+    CopyExample,
     TranslateTo(String),
     CopyMcp,
     PickCodex,
@@ -168,6 +174,12 @@ pub struct WinState {
     pub transfer_on: bool,
     pub transfer_url: String,
     pub voice_ready: bool,
+    pub voice: Voice,
+    /// What the last try heard.
+    pub voice_said: Option<String>,
+    /// Another program already owns the voice typing shortcut.
+    pub voice_key_taken: bool,
+    pub mic: String,
     pub update: Option<String>,
     /// The last update check found nothing newer.
     pub checked: bool,
@@ -202,6 +214,10 @@ impl Default for WinState {
             transfer_on: false,
             transfer_url: String::new(),
             voice_ready: false,
+            voice: Voice::Idle,
+            voice_said: None,
+            voice_key_taken: false,
+            mic: String::new(),
             update: None,
             checked: false,
             note: String::new(),
@@ -229,6 +245,8 @@ enum Rank {
 /// The control at the right end of a row.
 enum Ctl {
     Switch(bool, Setting),
+    /// A switch for something that is not a plain setting.
+    Flip(bool, WinAction),
     /// Width, then label, chosen, action.
     Pick(f32, Vec<(String, bool, WinAction)>),
     /// Label, primary, action.
@@ -243,10 +261,12 @@ struct Row {
     ctl: Ctl,
     /// A status dot before the title.
     dot: Option<Color>,
+    /// A logo before the title.
+    logo: Option<(Icon, Color)>,
 }
 
 fn row(title: &str, sub: &str, ctl: Ctl) -> Row {
-    Row { title: title.into(), sub: sub.into(), ctl, dot: None }
+    Row { title: title.into(), sub: sub.into(), ctl, dot: None, logo: None }
 }
 
 fn toggle(title: &str, sub: &str, on: bool, s: Setting) -> Row {
@@ -369,6 +389,12 @@ impl Ui<'_, '_> {
         y + lines.len() as f32 * size * 1.42
     }
 
+    /// A small title above a card; returns where the card starts.
+    fn section(&mut self, s: &str, x: f32, y: f32) -> f32 {
+        self.c.text(s, x + 4.0, y + 8.0, W - SIDE - 72.0, 12.0, Weight::Semibold, self.p.muted, Align::Left);
+        y + 22.0
+    }
+
     /// A card with one row per setting; returns the y below it.
     fn group(&mut self, x: f32, y: f32, w: f32, rows: Vec<Row>) -> f32 {
         let p = self.p;
@@ -376,12 +402,12 @@ impl Ui<'_, '_> {
             .into_iter()
             .map(|r| {
                 let cw = match &r.ctl {
-                    Ctl::Switch(..) => 40.0,
+                    Ctl::Switch(..) | Ctl::Flip(..) => 40.0,
                     Ctl::Pick(w, _) => *w,
                     Ctl::Button(t, ..) => (self.c.measure(t, 12.5, Weight::Semibold) + 32.0).max(96.0),
                     Ctl::Label(t) => self.c.measure(t, 12.0, Weight::Semibold),
                 };
-                let lines = self.lines(&r.sub, w - cw - 52.0, 11.5);
+                let lines = self.lines(&r.sub, w - cw - 52.0 - if r.logo.is_some() { 38.0 } else { 0.0 }, 11.5);
                 let h = ROW + lines.len().saturating_sub(1) as f32 * 15.0;
                 (r, cw, lines, h)
             })
@@ -392,7 +418,7 @@ impl Ui<'_, '_> {
         for (i, (r, cw, lines, h)) in laid.into_iter().enumerate() {
             let cx = x + w - 16.0 - cw;
             let cy = ry + h / 2.0;
-            if let Ctl::Switch(..) = r.ctl {
+            if let Ctl::Switch(..) | Ctl::Flip(..) = r.ctl {
                 if self.hov(x, ry, w, h) {
                     self.c.rect(x + 4.0, ry + 3.0, w - 8.0, h - 6.0, 11.0, p.hover);
                 }
@@ -405,6 +431,10 @@ impl Ui<'_, '_> {
                 self.c.circle(tx + 4.0, ry + 18.5, 4.0, col);
                 tx += 16.0;
             }
+            if let Some((icon, col)) = r.logo {
+                icons::draw(self.c, icon, tx + 11.0, cy, 21.0, col);
+                tx += 38.0;
+            }
             let ty = if lines.is_empty() { cy } else { ry + 18.0 };
             self.c.text(&r.title, tx, ty, cx - tx - 12.0, 13.5, Weight::Semibold, p.ink, Align::Left);
             for (k, line) in lines.iter().enumerate() {
@@ -414,6 +444,10 @@ impl Ui<'_, '_> {
                 Ctl::Switch(on, s) => {
                     self.switch(cx, cy - 11.5, on);
                     self.hit(x, ry, w, h, WinAction::Toggle(s));
+                }
+                Ctl::Flip(on, a) => {
+                    self.switch(cx, cy - 11.5, on);
+                    self.hit(x, ry, w, h, a);
                 }
                 Ctl::Pick(pw, items) => self.segmented(cx, cy - 16.0, pw, &items),
                 Ctl::Button(label, primary, a) => self.button(cx, cy - 16.0, cw, 32.0, &label, if primary { Rank::Tinted } else { Rank::Quiet }, a),
@@ -580,7 +614,7 @@ fn island(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
         row(l(en, "Screen", "Layar"), l(en, "Where the island lives", "Tempat island tampil"), Ctl::Pick(sw, screens)),
         toggle(l(en, "Date next to the clock", "Tanggal di samping jam"), l(en, "Short day and date in the idle island", "Hari dan tanggal singkat saat island diam"), c.clock_date, Setting::ClockDate),
         toggle(l(en, "CPU and RAM next to the clock", "CPU dan RAM di samping jam"), l(en, "Live load of this PC, read every 2 seconds", "Beban PC saat ini, dibaca tiap 2 detik"), c.sys_pill, Setting::SysPill),
-        toggle(l(en, "Show downloads", "Tampilkan unduhan"), l(en, "Live browser downloads with speed", "Unduhan browser yang berjalan, dengan kecepatannya"), c.downloads, Setting::Downloads),
+        toggle(l(en, "Show downloads", "Tampilkan unduhan"), l(en, "Size and speed while a browser downloads, then a message to open the file", "Ukuran dan kecepatan saat browser mengunduh, lalu kabar untuk membuka filenya"), c.downloads, Setting::Downloads),
         toggle(l(en, "Mic and camera dots", "Titik mikrofon dan kamera"), l(en, "A small dot while an app uses the microphone or camera", "Titik kecil saat aplikasi memakai mikrofon atau kamera"), c.privacy_dots, Setting::PrivacyDots),
         toggle(l(en, "Slim when a window is maximized", "Ramping saat jendela penuh"), l(en, "Shrinks to a thin line; double-click the island any time", "Mengecil jadi garis tipis; klik dua kali island kapan saja"), c.compact_when_maximized, Setting::Compact),
         toggle(l(en, "Hide in fullscreen", "Sembunyi di layar penuh"), l(en, "Steps aside for games and videos; timers keep running", "Minggir saat game dan video; timer tetap jalan"), c.hide_in_fullscreen, Setting::HideFullscreen),
@@ -627,81 +661,122 @@ fn phone(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
     ui.text_button(x, y + 8.0, l(en, "Open data folder", "Buka folder data"), WinAction::OpenData);
 }
 
+fn logo(kind: crate::agents::Kind, p: &Palette, on: bool) -> (Icon, Color) {
+    use crate::agents::Kind;
+    let (icon, col) = match kind {
+        Kind::ClaudeCode | Kind::ClaudeDesktop => (Icon::Claude, (217, 119, 87, 255)),
+        Kind::Codex => (Icon::Codex, p.ink),
+        Kind::Gemini => (Icon::Gemini, (92, 128, 240, 255)),
+        Kind::Cursor => (Icon::Cursor, p.ink),
+    };
+    (icon, if on { col } else { p.faint })
+}
+
 fn agent(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
     use crate::agents::Kind;
     let (en, p) = (c.en(), ui.p);
-    ui.heading("AI Agent", l(en, "Quota and work status show up by themselves. Connect an agent to let it use Wisp's tools too.", "Kuota dan status kerja tampil sendiri. Sambungkan agent supaya bisa memakai alat Wisp juga."), x);
+    ui.heading("AI Agent", l(en, "What Wisp shows about your agents, and what they may do in Wisp.", "Apa yang Wisp tampilkan dari agent-mu, dan apa yang boleh mereka lakukan di Wisp."), x);
+    let found = |k: Kind| st.agents.iter().any(|a| a.kind == k && a.found);
+    let y = ui.section(l(en, "Shown on the island", "Tampil di island"), x, TOP - 10.0);
+    let mut rows = Vec::new();
+    for (kind, on, s) in [(Kind::ClaudeCode, c.claude_auto, Setting::ClaudeAuto), (Kind::Codex, c.codex_auto, Setting::CodexAuto)] {
+        let program = if kind == Kind::Codex { st.codex.is_some() } else { st.claude };
+        let mut r = if !st.agents.is_empty() && !found(kind) && !program {
+            row(kind.name(), l(en, "Not found on this PC", "Tidak ditemukan di PC ini"), Ctl::Label(String::new()))
+        } else if !on {
+            toggle(kind.name(), l(en, "Off: the island shows nothing about it", "Mati: island tidak menampilkan apa pun tentangnya"), on, s)
+        } else if program || st.agents.is_empty() {
+            toggle(kind.name(), l(en, "Quota left, work status, and a message when it is done", "Sisa kuota, status kerja, dan pesan saat selesai"), on, s)
+        } else if kind == Kind::Codex {
+            row(kind.name(), l(en, "codex.exe was not found, so the quota cannot be read", "codex.exe tidak ditemukan, jadi kuotanya tidak terbaca"), Ctl::Button(l(en, "Choose…", "Pilih…").into(), true, WinAction::PickCodex))
+        } else {
+            toggle(kind.name(), l(en, "Its program was not found, so only the work status shows", "Programnya tidak ditemukan, jadi hanya status kerja yang tampil"), on, s)
+        };
+        r.logo = Some(logo(kind, p, on));
+        rows.push(r);
+    }
+    rows.push(toggle(l(en, "Tell me when an agent is done", "Kabari saat agent selesai"), l(en, "Only for work that took longer than 15 seconds", "Hanya untuk pekerjaan yang lebih dari 15 detik"), c.agent_done, Setting::AgentDone));
+    rows.push(row(l(en, "Warn me when a quota drops to", "Ingatkan saat sisa kuota"), "", pick(190.0, &[(10, "10%"), (15, "15%"), (25, "25%")], c.pulse_alert, WinAction::Alert)));
+    let y = ui.group(x, y, w, rows);
+
+    let y = ui.section(l(en, "May use Wisp: send files to your phone, add to-dos, show progress", "Boleh memakai Wisp: kirim file ke HP, tambah tugas, tampilkan progres"), x, y + 10.0);
     let rows: Vec<Row> = st
         .agents
         .iter()
+        .filter(|a| a.found)
         .map(|a| {
-            if !a.found {
-                let mut r = row(a.kind.name(), l(en, "Not found on this PC", "Tidak ditemukan di PC ini"), Ctl::Label(String::new()));
-                r.dot = Some(p.off);
-                return r;
-            }
-            let mut parts = Vec::new();
-            let quota = match a.kind {
-                Kind::ClaudeCode => Some(st.claude && c.claude_auto || a.status_line == Some(true)),
-                Kind::Codex => Some(st.codex.is_some() && c.codex_auto),
-                _ => None,
-            };
-            if let Some(q) = quota {
-                parts.push(if q { l(en, "Quota shown in Agent Pulse", "Kuota tampil di Agent Pulse") } else { l(en, "Quota is not read", "Kuota tidak dibaca") });
-            }
-            parts.push(if a.mcp { l(en, "Wisp tools connected", "alat Wisp tersambung") } else { l(en, "Wisp tools not connected", "alat Wisp belum tersambung") });
-            let full = a.mcp && (a.kind != Kind::ClaudeCode || a.status_line == Some(true) || a.foreign_status);
             let ctl = if st.busy == Some(a.kind) {
                 Ctl::Label(l(en, "One moment…", "Sebentar…").into())
-            } else if full {
-                Ctl::Button(l(en, "Disconnect", "Lepas").into(), false, WinAction::AgentDisconnect(a.kind))
             } else {
-                Ctl::Button(l(en, "Connect", "Sambungkan").into(), true, WinAction::AgentConnect(a.kind))
+                Ctl::Flip(a.mcp, if a.mcp { WinAction::AgentDisconnect(a.kind) } else { WinAction::AgentConnect(a.kind) })
             };
-            let mut sub = parts.join(" · ");
-            if sub.starts_with("alat") {
-                sub.replace_range(..1, "A");
-            }
-            let mut r = row(a.kind.name(), &sub, ctl);
-            r.dot = Some(if a.mcp || quota == Some(true) { p.accent } else { (224, 164, 60, 255) });
+            let mut r = row(a.kind.name(), if a.mcp { l(en, "Allowed. Sessions opened from now on can use it", "Diizinkan. Berlaku untuk sesi yang dibuka mulai sekarang") } else { l(en, "Not allowed", "Tidak diizinkan") }, ctl);
+            r.logo = Some(logo(a.kind, p, a.mcp));
             r
         })
         .collect();
+    let any = st.agents.iter().any(|a| a.found && a.mcp);
     let y = if rows.is_empty() {
-        ui.group(x, TOP, w, vec![row(l(en, "Looking for agents…", "Mencari agent…"), "", Ctl::Label(String::new()))])
+        let t = if st.agents.is_empty() { l(en, "Looking for agents…", "Mencari agent…") } else { l(en, "No agent found on this PC", "Tidak ada agent di PC ini") };
+        ui.group(x, y, w, vec![row(t, "", Ctl::Label(String::new()))])
     } else {
-        ui.group(x, TOP, w, rows)
+        ui.group(x, y, w, rows)
     };
-    let codex = match &st.codex {
-        Some(_) => l(en, "From Codex's own log, or by asking Codex", "Dari catatan Codex sendiri, atau dengan bertanya ke Codex").to_string(),
-        None => l(en, "codex.exe was not found; choose it below", "codex.exe tidak ditemukan; pilih di bawah").to_string(),
-    };
-    let claude = if st.claude { l(en, "With its own /usage command, which uses no quota", "Dengan perintah /usage miliknya, tanpa memakai kuota") } else { l(en, "Claude Code was not found on this PC", "Claude Code tidak ditemukan di PC ini") };
-    let y = ui.group(x, y + 12.0, w, vec![
-        toggle(l(en, "Read Claude Code's quota", "Baca kuota Claude Code"), claude, c.claude_auto, Setting::ClaudeAuto),
-        toggle(l(en, "Read Codex's quota", "Baca kuota Codex"), &codex, c.codex_auto, Setting::CodexAuto),
-        toggle(l(en, "Tell me when an agent is done", "Kabari saat agent selesai"), l(en, "A banner when Claude Code or Codex finishes working", "Banner saat Claude Code atau Codex selesai bekerja"), c.agent_done, Setting::AgentDone),
-        row(l(en, "Warn me below", "Ingatkan di bawah"), l(en, "Banner when a quota drops this low", "Banner saat sisa kuota serendah ini"), pick(190.0, &[(10, "10%"), (15, "15%"), (25, "25%")], c.pulse_alert, WinAction::Alert)),
-    ]);
-    let bw = ui.text_button(x, y + 12.0, l(en, "Choose codex.exe…", "Pilih codex.exe…"), WinAction::PickCodex);
-    ui.text_button(x + bw + 10.0, y + 12.0, l(en, "Copy MCP config", "Salin konfigurasi MCP"), WinAction::CopyMcp);
+    let mut bx = x;
+    if any {
+        bx += ui.text_button(bx, y + 8.0, l(en, "Copy a request to try", "Salin contoh permintaan"), WinAction::CopyExample) + 10.0;
+    }
+    ui.text_button(bx, y + 8.0, l(en, "Copy setup for another agent", "Salin pengaturan untuk agent lain"), WinAction::CopyMcp);
 }
 
 fn voice(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
     let (en, p) = (c.en(), ui.p);
-    ui.heading(l(en, "Voice typing", "Ketik suara"), l(en, "Dictate into any app. Speech never leaves this PC.", "Dikte ke aplikasi apa saja. Suara tidak pernah keluar dari PC ini."), x);
-    let lang = match c.voice_language.as_str() { "id" => "id", "en" => "en", _ => "auto" };
-    let y = ui.group(x, TOP, w, vec![
-        toggle(l(en, "Alt+Shift+Space to dictate", "Alt+Shift+Space untuk dikte"), l(en, "Press once to listen, again to type what you said", "Tekan sekali untuk mendengar, sekali lagi untuk mengetik"), c.voice, Setting::Voice),
-        row("Model", l(en, "Small hears better but takes longer", "Small lebih akurat tapi lebih lama"), pick(200.0, &[("base", "Base"), ("small", "Small")], if c.voice_model == "small" { "small" } else { "base" }, |m| WinAction::VoiceModel(m.into()))),
-        row(l(en, "Spoken language", "Bahasa bicara"), "", pick(280.0, &[("auto", l(en, "Automatic", "Otomatis")), ("id", "Indonesia"), ("en", "English")], lang, |v| WinAction::VoiceLanguage(v.into()))),
-    ]);
-    let status = if st.voice_ready {
-        l(en, "The model is downloaded and ready.", "Model sudah diunduh dan siap.")
-    } else {
-        l(en, "The first use downloads whisper.cpp and the model (about 60 to 190 MB) from GitHub and Hugging Face.", "Pemakaian pertama mengunduh whisper.cpp dan model (sekitar 60 sampai 190 MB) dari GitHub dan Hugging Face.")
+    ui.heading(l(en, "Voice typing", "Ketik suara"), l(en, "Talk, and the text appears where your cursor is. Your voice never leaves this PC.", "Bicara, dan teksnya muncul di tempat kursormu. Suaramu tidak keluar dari PC ini."), x);
+    let small = c.voice_model == "small";
+    let button = |t: &str, main: bool, a: WinAction| Ctl::Button(t.into(), main, a);
+    let (title, sub, ctl): (String, String, Ctl) = match &st.voice {
+        Voice::Preparing(pct) => (l(en, "Downloading…", "Mengunduh…").into(), l(en, "You can keep working meanwhile", "Kamu bisa lanjut bekerja sementara ini").into(), Ctl::Label(format!("{pct}%"))),
+        Voice::Listening { .. } => (l(en, "Listening…", "Mendengarkan…").into(), l(en, "Say a sentence, then press Done or just pause", "Ucapkan satu kalimat, lalu tekan Selesai atau diam sebentar").into(), button(l(en, "Done", "Selesai"), true, WinAction::VoiceTry)),
+        Voice::Transcribing => (l(en, "Writing…", "Menulis…").into(), l(en, "The model works on this PC", "Model bekerja di PC ini").into(), Ctl::Label("…".into())),
+        _ if !st.voice_ready => (
+            l(en, "One download first", "Unduh sekali dulu").into(),
+            format!("{} {} MB {}", l(en, "The speech model,", "Model suara,"), if small { 190 } else { 60 }, l(en, "from Hugging Face and GitHub", "dari Hugging Face dan GitHub")),
+            button(l(en, "Download", "Unduh"), true, WinAction::VoiceDownload),
+        ),
+        _ => (
+            l(en, "Try it here", "Coba di sini").into(),
+            match &st.voice_said {
+                Some(t) => format!("“{t}”"),
+                None if st.mic.is_empty() => l(en, "No microphone found", "Mikrofon tidak ditemukan").into(),
+                None => format!("{} {}", l(en, "Microphone:", "Mikrofon:"), st.mic),
+            },
+            button(l(en, "Speak", "Bicara"), true, WinAction::VoiceTry),
+        ),
     };
-    ui.paragraph(status, x + 4.0, y + 18.0, w - 8.0, 12.0, p.muted);
+    let mut state = row(&title, &sub, ctl);
+    state.dot = Some(match st.voice {
+        Voice::Listening { .. } => (226, 74, 66, 255),
+        Voice::Preparing(_) | Voice::Transcribing => (224, 164, 60, 255),
+        _ if st.voice_ready => p.accent,
+        _ => p.off,
+    });
+    let y = ui.group(x, TOP, w, vec![state]);
+    let keys = if st.voice_key_taken && c.voice {
+        l(en, "Another program uses this shortcut. Choose a different one", "Pintasan ini dipakai program lain. Pilih yang lain")
+    } else {
+        l(en, "Hold these with Space. Press to talk, press again when done", "Tahan bersama Spasi. Tekan untuk bicara, tekan lagi kalau selesai")
+    };
+    let lang = match c.voice_language.as_str() { "id" => "id", "en" => "en", _ => "auto" };
+    let y = ui.group(x, y + 12.0, w, vec![
+        toggle(l(en, "Voice typing shortcut", "Pintasan ketik suara"), l(en, "Works in every app", "Berlaku di semua aplikasi"), c.voice, Setting::Voice),
+        row(l(en, "Shortcut", "Pintasan"), keys, pick(270.0, &[("alt-shift", "Alt+Shift"), ("ctrl-alt", "Ctrl+Alt"), ("ctrl-shift", "Ctrl+Shift")], c.voice_keys.as_str(), |k| WinAction::VoiceKeys(k.into()))),
+        toggle(l(en, "Stop after a pause", "Berhenti setelah jeda"), l(en, "Finishes by itself when you are quiet for 2.5 seconds", "Selesai sendiri saat kamu diam 2,5 detik"), c.voice_auto_stop, Setting::VoiceStop),
+    ]);
+    ui.group(x, y + 12.0, w, vec![
+        row(l(en, "Spoken language", "Bahasa bicara"), l(en, "A fixed language is faster and more accurate", "Bahasa yang dipilih lebih cepat dan lebih tepat"), pick(280.0, &[("auto", l(en, "Automatic", "Otomatis")), ("id", "Indonesia"), ("en", "English")], lang, |v| WinAction::VoiceLanguage(v.into()))),
+        row(l(en, "Accuracy", "Ketepatan"), l(en, "Accurate makes fewer mistakes and takes about three times longer", "Teliti lebih sedikit salah, tapi sekitar tiga kali lebih lama"), pick(200.0, &[("base", l(en, "Fast", "Cepat")), ("small", l(en, "Accurate", "Teliti"))], if small { "small" } else { "base" }, |m| WinAction::VoiceModel(m.into()))),
+        row(l(en, "Microphone", "Mikrofon"), l(en, "Wisp uses the default microphone of Windows", "Wisp memakai mikrofon bawaan Windows"), button(l(en, "Change…", "Ganti…"), false, WinAction::MicSettings)),
+    ]);
 }
 
 fn about(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
@@ -876,8 +951,14 @@ mod tests {
         let agents = KINDS.iter().map(|&kind| Agent { kind, found: true, mcp: false, status_line: None, foreign_status: false }).collect();
         let todos = (0..30).map(|id| crate::day::Todo { id, title: "x".into(), done: false, daily: true, at: Some(60) }).collect();
         let mut st = WinState { agents, todos, monitors: 4, transfer_on: true, transfer_url: "http://192.168.100.200:47120/p/8f3a".into(), ..Default::default() };
-        for lang in ["id", "en"] {
-            let cfg = Settings { language: lang.into(), ..Settings::default() };
+        for (lang, ready) in [("id", true), ("en", true), ("id", false), ("en", false)] {
+            let cfg = Settings { language: lang.into(), voice: true, ..Settings::default() };
+            st.voice_ready = ready;
+            st.voice_key_taken = ready;
+            st.voice_said = Some("Besok pagi kita rapat jam sembilan, jangan lupa bawa laptop dan catatan minggu lalu. ".repeat(2));
+            for a in &mut st.agents {
+                a.mcp = ready;
+            }
             for page in PAGES {
                 st.page = page;
                 let (_, hits) = render(&cfg, &st, &mut text, 1.0);

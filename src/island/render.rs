@@ -7,7 +7,7 @@ use crate::config::Shape;
 use crate::gfx::{Body, Canvas, Color, draw_body, mix, with_alpha};
 use crate::icons::{self, Icon};
 use crate::island::model::*;
-use crate::island::panels;
+use crate::island::{panels, sky};
 use crate::island::widgets::{Style, Ui};
 use crate::text::{Align, Text, Weight};
 use crate::theme::*;
@@ -69,7 +69,7 @@ pub fn draw(m: &Island, text: &mut Text, scale: f32, min: (f32, f32), mut pm: Pi
     let mut lit = mix(INK_COMPACT, INK_TOP, tall);
     if !m.expanded && m.hover.is_some() {
         // The closed island answers the mouse: it can be opened.
-        lit = mix(lit, (120, 128, 142, 255), 0.16);
+        lit = mix(lit, (120, 128, 142, 255), if m.compact() == Compact::Idle { 0.05 } else { 0.16 });
     }
     let mut lift = (h * 0.6).clamp(12.0, 170.0);
     if m.expanded && m.tab == Tab::Music && m.media.available {
@@ -121,13 +121,12 @@ fn draw_breath(c: &mut Canvas, m: &Island, x: f32, y: f32, w: f32, h: f32) {
             Some(a) => (a.progress.map(|p| p as f32 / 100.0), MINT, a.progress.is_none()),
             None => (Some(1.0), MINT, false),
         },
-        Compact::Download => (None, BLUE, true),
+        Compact::Download => (None, BLUE, m.downloads.iter().any(|d| !d.paused)),
         Compact::Focus => {
             let f = m.focus.remaining(m.now) / m.focus.total.max(1.0);
             (Some(1.0 - f as f32), if m.focus.phase == Phase::Work { AMBER } else { MINT }, false)
         }
         Compact::Media if m.media.playing => (None, m.media.accent(), true),
-        Compact::Voice => (None, RED, true),
         _ => return,
     };
     let inset = (h / 2.0).min(18.0);
@@ -165,8 +164,30 @@ pub fn wisp_dots(c: &mut Canvas, cx: f32, cy: f32, phase: f32, active: bool, col
     }
 }
 
-fn clock_text(m: &Island) -> &str {
-    &m.clock
+
+/// The symbol and colour of a message. Agents show their own logo.
+pub fn look(kind: ToastKind) -> (Icon, Color) {
+    match kind {
+        ToastKind::Info => (Icon::Bell, BLUE),
+        ToastKind::File => (Icon::Phone, MINT),
+        ToastKind::Agent => (Icon::Pulse, LILAC),
+        ToastKind::Claude => (Icon::Claude, CLAUDE),
+        ToastKind::Codex => (Icon::Codex, TEXT),
+        ToastKind::Gemini => (Icon::Gemini, BLUE),
+        ToastKind::Cursor => (Icon::Cursor, TEXT),
+        ToastKind::Download => (Icon::Download, BLUE),
+        ToastKind::Voice => (Icon::Mic, MINT),
+        ToastKind::Warn => (Icon::Bolt, AMBER),
+        ToastKind::Done => (Icon::Check, MINT),
+    }
+}
+
+/// The tile with that symbol; a logo gets more room than a line icon.
+pub fn badge(ui: &mut Ui, kind: ToastKind, x: f32, y: f32, size: f32, alpha: f32) {
+    let (icon, col) = look(kind);
+    let logo = matches!(icon, Icon::Claude | Icon::Codex | Icon::Gemini | Icon::Cursor);
+    ui.c.rect(x, y, size, size, size / 3.0, with_alpha(with_alpha(col, if col == TEXT { 0.12 } else { 0.17 }), alpha));
+    icons::draw(ui.c, icon, x + size / 2.0, y + size / 2.0, size * if logo { 0.56 } else { 0.43 }, with_alpha(col, alpha));
 }
 
 fn draw_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
@@ -174,34 +195,8 @@ fn draw_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: 
     let a = |col: Color| with_alpha(col, alpha);
     let cy = y + h / 2.0;
     match m.compact() {
-        Compact::Idle => {
-            icons::mark(ui.c, x + 22.0, cy, 15.0, a(MINT));
-            let mut dx = x + 34.0;
-            if m.cfg.privacy_dots {
-                for (on, col) in [(m.privacy.1, (88, 214, 120, 255)), (m.privacy.0, AMBER)] {
-                    if on {
-                        ui.c.circle(dx + 2.0, cy, 3.0, a(col));
-                        dx += 9.0;
-                    }
-                }
-            }
-            if m.cfg.sys_pill {
-                let cpu = format!("{:.0}%", m.stats.cpu);
-                let ram = format!("{:.0}%", m.stats.ram_pct);
-                ui.c.text("CPU", dx + 6.0, cy, 30.0, 10.0, Weight::Bold, a(TEXT_3), Align::Left);
-                ui.c.text(&cpu, dx + 32.0, cy, 34.0, 12.5, Weight::Semibold, a(MINT), Align::Left);
-                ui.c.text("RAM", dx + 66.0, cy, 30.0, 10.0, Weight::Bold, a(TEXT_3), Align::Left);
-                ui.c.text(&ram, dx + 93.0, cy, 34.0, 12.5, Weight::Semibold, a(BLUE), Align::Left);
-                dx += 118.0;
-            }
-            if m.cfg.clock_date && !m.date.is_empty() {
-                ui.c.text(&m.date, dx + 4.0, cy, w - (dx - x) - 70.0, 12.5, Weight::Medium, a(TEXT_2), Align::Right);
-            }
-            ui.c.text_ex(clock_text(m), x, cy, w - 16.0, 15.0, Weight::Heavy, -0.01, a(TEXT), Align::Right, None);
-            if m.unread > 0 {
-                ui.c.circle(x + w - 7.0, y + 7.0, 3.0, a(MINT));
-            }
-        }
+        Compact::Idle if m.glance() => sky::glance(ui, m, x, y, w, h, alpha),
+        Compact::Idle => sky::idle(ui, m, x, y, w, h, alpha),
         Compact::Peek => {
             let col = if m.media.playing { m.media.accent() } else { (255, 255, 255, 60) };
             ui.c.rect(x + w / 2.0 - 14.0, cy - 1.0, 28.0, 2.0, 1.0, a(col));
@@ -246,11 +241,14 @@ fn draw_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: 
         }
         Compact::Download => {
             let d = &m.downloads[0];
-            ui.c.circle(x + 22.0, cy, 10.0, a(with_alpha(BLUE, 0.18)));
-            icons::draw(ui.c, Icon::Download, x + 22.0, cy, 11.0, a(BLUE));
-            let more = if m.downloads.len() > 1 { format!(" +{}", m.downloads.len() - 1) } else { String::new() };
-            ui.c.text(&format!("{}{more}", d.name), x + 40.0, cy, w - 130.0, 12.5, Weight::Semibold, a(TEXT), Align::Left);
-            ui.c.text(&format_speed(d.speed), x + w - 100.0, cy, 84.0, 12.0, Weight::Semibold, a(BLUE), Align::Right);
+            let (name, state) = download_text(d, en);
+            ui.c.circle(x + 26.0, cy, 14.0, a(with_alpha(BLUE, 0.18)));
+            icons::draw(ui.c, Icon::Download, x + 26.0, cy, 14.0, a(BLUE));
+            ui.c.text(&name, x + 50.0, cy - 8.0, w - 66.0, 13.0, Weight::Semibold, a(TEXT), Align::Left);
+            ui.c.text(&state, x + 50.0, cy + 9.0, w - 130.0, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
+            if m.downloads.len() > 1 {
+                ui.c.text(&format!("+{} {}", m.downloads.len() - 1, l(en, "more", "lagi")), x + w - 80.0, cy + 9.0, 62.0, 11.5, Weight::Semibold, a(BLUE), Align::Right);
+            }
         }
         Compact::Focus => {
             let left = m.focus.remaining(m.now);
@@ -271,8 +269,13 @@ fn draw_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: 
                 _ => MINT,
             };
             let frac = low.map(|w| w.left as f32 / 100.0).unwrap_or(0.0);
-            ui.c.ring(x + 21.0, cy, 8.0, 2.2, a((255, 255, 255, 26)));
-            ui.c.arc(x + 21.0, cy, 8.0, 0.0, std::f32::consts::TAU * frac, 2.4, a(col));
+            if i < 2 {
+                let (icon, ink) = look(if i == 0 { ToastKind::Codex } else { ToastKind::Claude });
+                icons::draw(ui.c, icon, x + 21.0, cy, 16.0, a(ink));
+            } else {
+                ui.c.ring(x + 21.0, cy, 8.0, 2.2, a((255, 255, 255, 26)));
+                ui.c.arc(x + 21.0, cy, 8.0, 0.0, std::f32::consts::TAU * frac, 2.4, a(col));
+            }
             let short = ["Codex", "Claude", "Custom"][i];
             ui.c.text(short, x + 38.0, cy, 70.0, 12.0, Weight::Semibold, a(TEXT_2), Align::Left);
             let label = match (m.cfg.pulse_masked, low) {
@@ -284,42 +287,61 @@ fn draw_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: 
         }
         Compact::Toast => {
             if let Some(t) = &m.toast {
-                let (icon, col) = match t.kind {
-                    ToastKind::Info => (Icon::Bell, BLUE),
-                    ToastKind::File => (Icon::Phone, MINT),
-                    ToastKind::Agent => (Icon::Sparkle, LILAC),
-                    ToastKind::Warn => (Icon::Bolt, AMBER),
-                    ToastKind::Done => (Icon::Check, MINT),
-                };
-                ui.c.rect(x + 16.0, cy - 21.0, 42.0, 42.0, 14.0, a(with_alpha(col, 0.18)));
-                icons::draw(ui.c, icon, x + 37.0, cy, 18.0, a(col));
-                ui.c.text(&t.title, x + 70.0, cy - 10.0, w - 92.0, 14.0, Weight::Bold, a(TEXT), Align::Left);
-                ui.c.text(&t.body, x + 70.0, cy + 10.0, w - 92.0, 12.0, Weight::Medium, a(TEXT_2), Align::Left);
+                badge(ui, t.kind, x + 16.0, cy - 21.0, 42.0, alpha);
+                if t.long() {
+                    ui.c.text(&t.title, x + 70.0, cy - 21.0, w - 92.0, 14.0, Weight::Bold, a(TEXT), Align::Left);
+                    wrap(ui.c, &t.body, x + 70.0, cy + 1.0, w - 92.0, 12.0, 17.0, 2, a(TEXT_2));
+                } else {
+                    ui.c.text(&t.title, x + 70.0, cy - 10.0, w - 92.0, 14.0, Weight::Bold, a(TEXT), Align::Left);
+                    ui.c.text(&t.body, x + 70.0, cy + 10.0, w - 92.0, 12.0, Weight::Medium, a(TEXT_2), Align::Left);
+                }
             }
         }
-        Compact::Voice => {
-            let (label, col) = match &m.voice {
-                Voice::Listening { .. } => (l(en, "Listening… press again to type", "Mendengarkan… tekan lagi untuk mengetik"), RED),
-                Voice::Transcribing => (l(en, "Writing what you said…", "Menulis ucapanmu…"), MINT),
-                Voice::Preparing(_) => (l(en, "Preparing voice model…", "Menyiapkan model suara…"), AMBER),
-                _ => ("", MINT),
-            };
-            let pulse = 0.6 + 0.4 * (m.eq_phase * 1.4).sin().abs();
-            ui.c.circle(x + 22.0, cy, 9.0 * pulse, a(with_alpha(col, 0.25)));
-            ui.c.circle(x + 22.0, cy, 4.5, a(col));
-            let text = match &m.voice {
-                Voice::Preparing(p) => format!("{label} {p}%"),
-                _ => label.to_string(),
-            };
-            ui.c.text(&text, x + 40.0, cy, w - 90.0, 12.5, Weight::Semibold, a(TEXT), Align::Left);
-            let level = if let Voice::Listening { level, .. } = m.voice { level } else { 0.0 };
-            for i in 0..5 {
-                let t = m.eq_phase * 2.0 + i as f32;
-                let hh = 4.0 + (level * 14.0 + 3.0) * (0.5 + 0.5 * t.sin());
-                ui.c.rect(x + w - 50.0 + i as f32 * 6.0, cy - hh / 2.0, 3.0, hh, 1.5, a(with_alpha(col, 0.9)));
-            }
-        }
+        Compact::Voice => draw_voice(ui, m, x, y, w, h, alpha),
         Compact::Tour => draw_tour(ui, m, x, y, w, h, alpha),
+    }
+}
+
+fn draw_voice(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let en = m.en();
+    let a = |col: Color| with_alpha(col, alpha);
+    let cy = y + h / 2.0;
+    let spinner = |ui: &mut Ui, frac: Option<f32>, col: Color| {
+        ui.c.ring(x + 24.0, cy, 9.0, 2.0, a((255, 255, 255, 30)));
+        match frac {
+            Some(f) => ui.c.arc(x + 24.0, cy, 9.0, 0.0, std::f32::consts::TAU * f, 2.4, a(col)),
+            None => ui.c.arc(x + 24.0, cy, 9.0, m.now as f32 * 5.0, 1.8, 2.4, a(col)),
+        }
+    };
+    let two = |ui: &mut Ui, head: &str, sub: &str, tw: f32| {
+        ui.c.text(head, x + 46.0, cy - 7.5, tw, 13.0, Weight::Bold, a(TEXT), Align::Left);
+        ui.c.text(sub, x + 46.0, cy + 8.5, tw, 11.0, Weight::Medium, a(TEXT_2), Align::Left);
+    };
+    match &m.voice {
+        Voice::Listening { level, since } => {
+            let pulse = 0.55 + 0.45 * (m.eq_phase * 1.4).sin().abs();
+            ui.c.circle(x + 24.0, cy, 7.0 + 5.0 * level.max(0.3 * pulse), a(with_alpha(RED, 0.26)));
+            ui.c.circle(x + 24.0, cy, 5.0, a(RED));
+            let head = format!("{} {}", l(en, "Listening", "Mendengarkan"), mmss(m.now - since));
+            two(ui, &head, l(en, "Click when done, Esc cancels", "Klik kalau selesai, Esc batal"), w - 184.0);
+            // The voice itself moves the bars, so it is clear the mic hears it.
+            for i in 0..7 {
+                let wave = 0.45 + 0.55 * (m.eq_phase * 2.2 + i as f32 * 0.9).sin().abs();
+                let hh = 3.0 + level * 24.0 * wave;
+                ui.c.rect(x + w - 130.0 + i as f32 * 6.0, cy - hh / 2.0, 3.0, hh, 1.5, a(with_alpha(RED, 0.9)));
+            }
+            ui.hit(x, y, w, h, Action::VoiceToggle);
+            ui.icon_button(x + w - 80.0, cy - 15.0, 30.0, Icon::Check, Style::Primary, Action::VoiceToggle);
+            ui.icon_button(x + w - 44.0, cy - 15.0, 30.0, Icon::Close, Style::Quiet, Action::VoiceCancel);
+        }
+        Voice::Preparing(p) => {
+            spinner(ui, Some(*p as f32 / 100.0), AMBER);
+            two(ui, l(en, "Getting voice typing ready", "Menyiapkan ketik suara"), &format!("{} {p}%", l(en, "One-time download", "Unduhan sekali saja")), w - 62.0);
+        }
+        _ => {
+            spinner(ui, None, MINT);
+            two(ui, l(en, "Writing what you said", "Menulis ucapanmu"), l(en, "On this PC, takes a few seconds", "Di PC ini, butuh beberapa detik"), w - 62.0);
+        }
     }
 }
 
@@ -422,12 +444,16 @@ fn draw_tour(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, _h: f32, alpha: f3
     let pages: [(&str, &str, Icon); 4] = [
         (l(en, "Hi, I'm Wisp", "Hai, aku Wisp"), l(en, "I live at the top of your screen and stay out of the way until something happens.", "Aku tinggal di atas layar dan diam saja sampai ada yang perlu kamu lihat."), Icon::Sparkle),
         (l(en, "Click to open", "Klik untuk membuka"), l(en, "Music, notifications, phone transfer, focus timer, agent quota and quick controls are one click away.", "Musik, notifikasi, transfer HP, timer fokus, kuota agent, dan kontrol cepat tinggal sekali klik."), Icon::Expand),
-        (l(en, "Agent Pulse", "Agent Pulse"), l(en, "Connect Claude Code or Codex to see how much quota is left before you hit a limit.", "Hubungkan Claude Code atau Codex untuk melihat sisa kuota sebelum habis."), Icon::Pulse),
-        (l(en, "Voice typing", "Ketik suara"), l(en, "Press Alt+Shift+Space anywhere to dictate. Turn it on in Settings first.", "Tekan Alt+Shift+Space di mana saja untuk mendikte. Nyalakan dulu di Pengaturan."), Icon::Mic),
+        (l(en, "Agent Pulse", "Agent Pulse"), l(en, "Claude Code and Codex show up by themselves: quota left, who is working, and who is done.", "Claude Code dan Codex tampil sendiri: sisa kuota, siapa yang bekerja, dan siapa yang selesai."), Icon::Pulse),
+        (l(en, "Voice typing", "Ketik suara"), l(en, "Talk instead of typing, in any app. Try it once in Settings > Voice typing.", "Bicara, tidak perlu mengetik, di aplikasi apa saja. Coba dulu di Pengaturan > Ketik suara."), Icon::Mic),
     ];
     let (title, body, icon) = pages[step.min(3)];
     ui.c.rect(x + 22.0, y + 24.0, 46.0, 46.0, 16.0, a(with_alpha(MINT, 0.16)));
-    icons::draw(ui.c, icon, x + 45.0, y + 47.0, 22.0, a(MINT));
+    if step == 0 {
+        icons::mark(ui.c, x + 45.0, y + 47.0, 24.0, a(MINT));
+    } else {
+        icons::draw(ui.c, icon, x + 45.0, y + 47.0, 22.0, a(MINT));
+    }
     ui.c.text(title, x + 84.0, y + 36.0, w - 106.0, 17.0, Weight::Bold, a(TEXT), Align::Left);
     wrap(ui.c, body, x + 84.0, y + 60.0, w - 106.0, 12.5, 17.0, 2, a(TEXT_2));
     for i in 0..4 {
@@ -467,6 +493,19 @@ pub fn wrap(c: &mut Canvas, text: &str, x: f32, top_cy: f32, w: f32, size: f32, 
 pub fn mmss(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+/// Name and state of a running download.
+pub fn download_text(d: &super::model::Download, en: bool) -> (String, String) {
+    let name = if d.name.is_empty() { l(en, "Downloading a file", "Mengunduh file").to_string() } else { d.name.clone() };
+    let state = if d.paused {
+        format!("{} · {}", format_size(d.bytes), l(en, "waiting for data", "menunggu data"))
+    } else if d.speed < 1000.0 {
+        format_size(d.bytes)
+    } else {
+        format!("{} · {}", format_size(d.bytes), format_speed(d.speed))
+    };
+    (name, state)
 }
 
 pub fn format_speed(bps: f64) -> String {

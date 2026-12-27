@@ -8,15 +8,17 @@ Island kecil di bagian atas layar Windows: musik dengan lirik, matahari terbit d
 
 - **Musik**: judul, artis dan sampul dari aplikasi apa pun yang memakai kontrol media Windows (Spotify, browser, dan lainnya). Lirik tersinkron dari LRCLIB dengan NetEase sebagai cadangan, terjemahan baris per baris, geser waktu lirik 0,3 detik per lagu, dan bar posisi yang bisa ditarik. Kalau pemutar tidak membagikan gambar sampul, Wisp mencarinya di katalog iTunes (bisa dimatikan).
 - **Hari ini**: jalur matahari hari ini dengan jam terbit, terbenam, dan sisa siang untuk 24 kota di seluruh dunia (dihitung di komputer sendiri), jam dunia sampai 3 kota dengan selisih waktunya, cuaca dari Open-Meteo, hitungan gelas air dengan pengingat, pengingat istirahat mata, dan to-do dengan jam pengingat atau berulang tiap hari. To-do bisa ditambah dari jendela pengaturan, perintah `wisp todo`, atau agent lewat MCP.
-- **Agent otomatis**: Wisp mencari Claude Code, Codex, Gemini CLI, Cursor, dan Claude Desktop di PC-mu dan menampilkannya di Pengaturan > AI Agent. Satu klik Sambungkan menambahkan server MCP Wisp ke agent itu, setelah menjelaskan apa yang berubah. File konfigurasinya dicadangkan dulu (`.wisp-backup`), dan Lepas membatalkannya. Wisp tidak pernah membaca file login.
-- **Agent Pulse**: sisa kuota Claude Code dan Codex muncul sendiri, tanpa pengaturan. Claude Code dibaca lewat perintah `/usage` miliknya (tidak memakai kuota) atau status line, Codex dari catatan sesinya atau `codex.exe`. Terlihat juga sesi mana yang sedang bekerja, dengan banner saat agent selesai dan peringatan saat kuota di bawah batas yang kamu pilih.
+- **Agent otomatis**: Wisp mencari Claude Code, Codex, Gemini CLI, Cursor, dan Claude Desktop di PC-mu. Di Pengaturan > AI Agent ada dua hal yang terpisah: apa yang *tampil di island* (kuota, status kerja, kabar selesai per agent), dan agent mana yang *boleh memakai Wisp* (mengirim file, catatan, dan banner lewat MCP). Perubahan dijelaskan dulu, file konfigurasi dicadangkan (`.wisp-backup`), dan mematikan sakelarnya membatalkan semuanya. Wisp tidak pernah membaca file login.
+- **Agent Pulse**: sisa kuota Claude Code dan Codex muncul sendiri, tanpa pengaturan. Claude Code dibaca lewat perintah `/usage` miliknya (tidak memakai kuota) atau status line, Codex dari catatan sesinya atau `codex.exe`. Terlihat juga sesi mana yang sedang bekerja, dengan banner berlogo agent-nya saat ia selesai dan peringatan saat kuota di bawah batas yang kamu pilih.
 - **MCP untuk agent**: 8 alat (kirim file, kirim catatan, aktivitas live dengan progress, banner, tambah to-do, lapor kuota, baca kuota).
 - **Transfer HP**: pindai QR, lalu kirim file dan catatan dua arah lewat Wi-Fi yang sama. Tanpa Wi-Fi, tombol Hotspot membuat jaringan sendiri dari PC. Server hanya menerima tautan dengan kunci acak dan berhenti saat dimatikan.
 - **Timer fokus**: 15, 25, 45 atau 50 menit dengan istirahat otomatis.
 - **Sistem**: CPU, RAM, ping, baterai, pilih output suara, mute mikrofon, tangkapan layar, kunci, tidur. CPU dan RAM juga bisa tampil di samping jam.
 - **HUD**: volume, kecerahan, pengisian baterai dan perangkat audio baru tampil di island.
-- **Unduhan dan privasi**: kecepatan unduhan di folder Downloads, titik saat mikrofon atau kamera dipakai.
-- **Ketik suara** (opsional, Alt+Shift+Space): rekam, ubah jadi teks di komputer sendiri dengan whisper.cpp, lalu diketik ke jendela yang aktif.
+- **Unduhan**: saat browser mengunduh ke folder Downloads, nama, ukuran, dan kecepatannya tampil langsung. Setelah selesai muncul kabar; klik untuk membuka letak filenya.
+- **Privasi**: titik saat mikrofon atau kamera dipakai.
+- **Ketik suara** (opsional, pintasan bisa dipilih, bawaan Alt+Shift+Space): tekan, bicara, dan berhenti; Wisp mengubahnya jadi teks di komputer sendiri dengan whisper.cpp lalu mengetiknya ke jendela yang sedang kamu pakai. Esc membatalkan. Kalau tidak bisa diketik, teksnya disalin.
+- **Tampilan diam**: jendela kecil ke langit kotamu. Matahari atau bulan berada di posisi sebenarnya, warnanya mengikuti jam, dan awan atau hujan mengikuti cuaca. Arahkan mouse untuk tanggal, cuaca, dan apa yang berikutnya.
 - **Update**: cek rilis GitHub (bisa dimatikan), lalu pasang versi baru dengan satu tombol di Tentang. Tidak ada yang dipasang tanpa kamu menekan tombol itu.
 - **Tampilan**: jendela pengaturan terang atau gelap mengikuti Windows, bentuk pill atau notch, layar utama, layar kursor atau layar tertentu, mengecil saat jendela dimaksimalkan, sembunyi saat fullscreen, bahasa Indonesia dan Inggris, tur singkat di awal.
 
@@ -57,7 +59,7 @@ Pintasan: Alt+Shift+W menampilkan atau menyembunyikan island, Alt+Shift+Space un
 
 Saat panel terbuka: panah atas dan bawah berganti bagian, Tab memilih tombol, Enter atau Spasi menekannya, Spasi menjeda lagu, panah kiri dan kanan memajukan lagu 5 detik, Esc menutup. Di jendela pengaturan, panah atas dan bawah berganti halaman. Klik sebuah pesan untuk membuka bagian yang dimaksud.
 
-Kalau ingin memasang status line Claude Code sendiri, tanpa tombol Sambungkan, tambahkan ini ke `~/.claude/settings.json`:
+Kalau ingin memasang status line Claude Code sendiri, tanpa sakelar di Pengaturan, tambahkan ini ke `~/.claude/settings.json`:
 
 ```json
 "statusLine": { "type": "command", "command": "C:/Tools/Wisp/wisp.exe --usage claude" }
@@ -65,7 +67,7 @@ Kalau ingin memasang status line Claude Code sendiri, tanpa tombol Sambungkan, t
 
 ## Ringan
 
-`wisp.exe` hanya memakai 47 paket Rust. Angka di bawah diukur untuk versi 0.3.0 di laptop Windows 11 dengan layar 165 Hz; skrip pengukurnya juga berjalan pada setiap build:
+`wisp.exe` hanya memakai 47 paket Rust. Angka di bawah diukur untuk versi 0.4.0 di laptop Windows 11 dengan layar 165 Hz; skrip pengukurnya juga berjalan pada setiap build:
 
 - Memori: sekitar 4 MB di kolom Memory Task Manager saat lagu dengan sampul dan lirik tampil. Memori privat sekitar 5 MB saat diam, 6,5 MB saat panel terbuka, lalu kembali turun setelah ditutup.
 - Animasi: satu frame saat panel membuka atau berganti tab selesai dalam 2 sampai 3,5 ms, cukup untuk layar 165 Hz. Gerakan bentuk mengikuti refresh layar.
@@ -99,4 +101,4 @@ Data disimpan di `%LOCALAPPDATA%\Wisp`.
 
 ## Lisensi
 
-MIT, lihat [LICENSE](LICENSE). Font Inter memakai SIL Open Font License, lihat [assets/inter-LICENSE.txt](assets/inter-LICENSE.txt).
+MIT, lihat [LICENSE](LICENSE). Font Inter memakai SIL Open Font License, lihat [assets/inter-LICENSE.txt](assets/inter-LICENSE.txt). Bentuk logo agent dari [Simple Icons](https://simpleicons.org) (CC0); logo dan namanya milik masing-masing perusahaan.

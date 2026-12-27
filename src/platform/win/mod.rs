@@ -63,6 +63,8 @@ const AMBIENT_FPS: f64 = 30.0;
 const AGENT_DONE_AFTER: u64 = 15;
 const HOTKEY_VOICE: i32 = 1;
 const HOTKEY_TOGGLE: i32 = 2;
+/// Escape, taken only while voice typing listens.
+const HOTKEY_CANCEL: i32 = 3;
 const REPO: &str = "gege010/wisp-island";
 
 /// Startup trace on stderr when WISP_TRACE is set, for diagnosing a window
@@ -130,9 +132,14 @@ enum Job {
     Agents(Vec<crate::agents::Agent>, Option<PathBuf>, Option<PathBuf>),
     /// Connecting or disconnecting an agent finished.
     AgentChanged { kind: crate::agents::Kind, on: bool, result: Result<String, String> },
-    Update(Option<(String, String, Option<String>)>),
+    /// The newest release if it is newer than this one, or no answer.
+    Update(Result<Option<(String, String, Option<String>)>, String>),
+    Hotspot(Result<hotspot::Hotspot, String>),
+    /// A phone opened the transfer page.
+    Phone,
+    /// Something arrived from the phone: a file or a note.
+    Received(bool, String),
     Installed(Result<PathBuf, String>),
-    Note(String),
     Weather(Option<crate::day::Weather>),
 }
 
@@ -171,12 +178,20 @@ struct App {
     media: media::Media,
     audio: audio::Audio,
     voice: voice::Voice,
+    /// The running voice typing is a try from the settings window.
+    voice_try: bool,
+    /// The person hid the island; only they bring it back.
+    away: bool,
+    /// Every open agent session, also of agents that are turned off.
+    sessions: Vec<crate::live::Session>,
+    /// The last window that was in front and is not Wisp's own.
+    last_front: usize,
     cpu: system::CpuMeter,
     lyric_store: crate::lyrics::Store,
     shelf: Arc<Mutex<Shelf>>,
     server: Option<Server>,
     hotspot: Option<hotspot::Hotspot>,
-    downloads: Arc<Mutex<Vec<Download>>>,
+    downloads: Arc<Mutex<watch::Feed>>,
     privacy: Arc<Mutex<(bool, bool)>>,
     jobs: Arc<Mutex<Vec<Job>>>,
     track_key: String,
@@ -205,6 +220,7 @@ struct App {
     water_at: f64,
     eye_at: f64,
     weather_at: f64,
+    weather_missed: u32,
     update_asset: Option<String>,
 }
 
@@ -276,20 +292,29 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     let mut text = Text::new();
     text.set_fallback_loader(Box::new(shell::fallback_fonts));
     let shelf = Arc::new(Mutex::new(Shelf::load(&dir)));
-    let downloads = Arc::new(Mutex::new(Vec::new()));
+    let downloads = Arc::new(Mutex::new(watch::Feed::default()));
     let privacy = Arc::new(Mutex::new((false, false)));
     watch::watch_downloads(h, APP_DOWNLOADS, downloads.clone());
     watch::watch_privacy(h, APP_PRIVACY, privacy.clone());
     let live = Arc::new(Mutex::new(None));
     watch_agents(h, live.clone());
     let mut island = Island::new(cfg);
+    island.pulse = crate::pulse::load_all(&dir);
+    for i in 0..3 {
+        if !island.cfg.follows(i) {
+            island.pulse[i] = Default::default();
+        }
+    }
+    island.choose_source();
     island.monitors = surface::monitor_rects().len();
     island.autostart = island.cfg.autostart;
-    island.pulse = crate::pulse::load_all(&dir);
-    island.choose_source();
     let app = App {
         lyric_store: crate::lyrics::Store::new(&dir),
         voice: voice::Voice::new(&dir, h, APP_VOICE),
+        voice_try: false,
+        away: false,
+        sessions: Vec::new(),
+        last_front: 0,
         media: media::Media::start(hwnd, APP_MEDIA),
         audio: audio::Audio::start(h, APP_VOLUME, APP_DEVICES),
         dir: dir.clone(),
@@ -337,6 +362,7 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         water_at: 0.0,
         eye_at: 0.0,
         weather_at: -10_000.0,
+        weather_missed: 0,
         update_asset: None,
     };
     trace("services started");
@@ -574,6 +600,14 @@ impl App {
         true
     }
 
+    /// Hides the island until it is asked for again, or brings it back.
+    fn toggle_island(&mut self) {
+        let on = !self.visible;
+        self.away = !on;
+        self.show(on);
+        self.dirty = true;
+    }
+
     fn update_clock(&mut self) {
         let t = util::local_time();
         let en = self.island.en();
@@ -587,6 +621,7 @@ impl App {
         let days_id = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
         let d = (t.wDayOfWeek as usize).min(6);
         self.island.date = format!("{} {}", if en { days_en[d] } else { days_id[d] }, t.wDay);
+        self.island.date_long = crate::day::long_date(d, t.wDay as u32, t.wMonth as u32, en);
     }
 
     fn frame(&mut self) {
@@ -635,9 +670,118 @@ impl App {
     fn apply_hotkeys(&mut self) {
         unsafe {
             UnregisterHotKey(self.hwnd, HOTKEY_VOICE);
+            self.win.voice_key_taken = false;
             if self.island.cfg.voice {
-                RegisterHotKey(self.hwnd, HOTKEY_VOICE, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE as u32);
+                let mods = match self.island.cfg.voice_keys.as_str() {
+                    "ctrl-alt" => MOD_CONTROL | MOD_ALT,
+                    "ctrl-shift" => MOD_CONTROL | MOD_SHIFT,
+                    _ => MOD_ALT | MOD_SHIFT,
+                };
+                self.win.voice_key_taken = RegisterHotKey(self.hwnd, HOTKEY_VOICE, mods | MOD_NOREPEAT, VK_SPACE as u32) == 0;
             }
+        }
+    }
+
+    /// Remembers where the person was working before Wisp comes to the front.
+    fn note_front(&mut self) {
+        let h = voice::front_window();
+        if h != 0 {
+            self.last_front = h;
+        }
+    }
+
+    /// The shortcut, the Dictate button and the Try button all end up here:
+    /// the first press listens, the second one writes.
+    fn voice_press(&mut self, trying: bool) {
+        let en = self.island.en();
+        match self.island.voice {
+            Voice::Listening { .. } => return self.voice.finish(),
+            Voice::Idle => {}
+            _ => return,
+        }
+        let model = self.island.cfg.voice_model.clone();
+        if !self.voice.ready(&model) {
+            self.voice.download(&model, en);
+            return self.on_voice();
+        }
+        self.note_front();
+        self.voice_try = trying;
+        self.win.voice_said = None;
+        if !trying && self.island.expanded {
+            // Back to the app, so its cursor is visible while talking.
+            self.island.expanded = false;
+            if self.last_front != 0 {
+                unsafe { SetForegroundWindow(self.last_front as HWND) };
+            }
+        }
+        let cfg = &self.island.cfg;
+        let order = voice::Order {
+            model,
+            language: cfg.voice_language.clone(),
+            target: (!trying).then_some(self.last_front),
+            auto_stop: cfg.voice_auto_stop,
+            en,
+        };
+        self.voice.start(order, clock());
+        unsafe { RegisterHotKey(self.hwnd, HOTKEY_CANCEL, MOD_NOREPEAT, VK_ESCAPE as u32) };
+        self.on_voice();
+        self.show(true);
+    }
+
+    /// Follows the voice thread: what it does now, and how it ended.
+    fn on_voice(&mut self) {
+        let en = self.island.en();
+        let mut now = self.voice.state.lock().map(|s| s.clone()).unwrap_or_default();
+        if let Voice::Listening { level, .. } = &mut now {
+            *level = self.voice.level();
+        } else {
+            unsafe { UnregisterHotKey(self.hwnd, HOTKEY_CANCEL) };
+        }
+        let end = match now {
+            Voice::Done { .. } | Voice::Failed(_) | Voice::Ready => {
+                if let Ok(mut s) = self.voice.state.lock() {
+                    *s = Voice::Idle;
+                }
+                self.win.voice_ready = self.voice.ready(&self.island.cfg.voice_model);
+                Some(std::mem::take(&mut now))
+            }
+            _ => None,
+        };
+        if self.island.voice != now {
+            self.win.voice = now.clone();
+            self.island.voice = now;
+            self.refresh_window();
+        }
+        self.dirty = true;
+        let name = l(en, "Voice typing", "Ketik suara");
+        match end {
+            Some(Voice::Done { text, .. }) if self.voice_try => self.win.voice_said = Some(text),
+            Some(Voice::Done { text, typed: true }) => {
+                self.island.keep(ToastKind::Voice, l(en, "Typed", "Diketik"), &text);
+                self.island.activity_done = Some((l(en, "Typed", "Sudah diketik").into(), clock() + 1.6));
+            }
+            Some(Voice::Done { text, .. }) => {
+                self.island.keep(ToastKind::Voice, l(en, "Dictated", "Didikte"), &text);
+                if util::set_clipboard_text(self.hwnd, &text) {
+                    self.island.answer(ToastKind::Voice, l(en, "Copied: press Ctrl+V to paste", "Disalin: tekan Ctrl+V untuk menempel"), &text);
+                }
+            }
+            Some(Voice::Ready) => {
+                let how = if self.island.cfg.voice {
+                    format!("{} {}", l(en, "Press", "Tekan"), self.island.cfg.voice_shortcut())
+                } else {
+                    l(en, "Press Dictate in the island", "Tekan Dikte di island").into()
+                };
+                self.island.answer(ToastKind::Voice, l(en, "Voice typing is ready", "Ketik suara sudah siap"), &format!("{how} {}", l(en, "and start talking", "lalu mulai bicara")));
+            }
+            Some(Voice::Failed(e)) => {
+                if self.voice_try && !self.settings.is_null() {
+                    self.flash(&e);
+                } else {
+                    self.island.answer(ToastKind::Warn, name, &e);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -667,9 +811,8 @@ impl App {
             }
             let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
             let found = crate::net::get(&url, &[("User-Agent", "Wisp"), ("Accept", "application/vnd.github+json")])
-                .ok()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .and_then(|v| {
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string()))
+                .map(|v| (|| {
                     let tag = v.get("tag_name")?.as_str()?.trim_start_matches('v').to_string();
                     let page = v.get("html_url")?.as_str()?.to_string();
                     let asset = v.get("assets").and_then(|a| a.as_array()).and_then(|list| {
@@ -678,7 +821,7 @@ impl App {
                         })
                     });
                     newer(&tag, env!("CARGO_PKG_VERSION")).then(|| (tag, page, asset.map(str::to_string)))
-                });
+                })());
             Job::Update(found)
         });
     }
@@ -801,11 +944,14 @@ impl App {
                         let lrc = self.island.lyrics.candidates.get(self.island.lyrics.chosen).map(|c| c.lrc.clone()).unwrap_or_default();
                         self.lyric_store.save_translation(&lrc, &self.island.cfg.translate_to, &lines);
                         self.island.lyrics.translated = lines;
+                    } else if key == self.track_key && self.island.expanded && self.island.tab == Tab::Music {
+                        self.island.answer(ToastKind::Warn, l(en, "Translation", "Terjemahan"), l(en, "The translation service did not answer", "Layanan terjemahan tidak menjawab"));
                     }
                 }
                 Job::Ping(ms) => {
                     self.island.stats.ping_running = false;
                     self.island.stats.ping_ms = ms;
+                    self.island.stats.ping_failed = ms.is_none();
                 }
                 Job::Quota(i, r) => {
                     self.island.pulse_syncing[i] = false;
@@ -828,9 +974,9 @@ impl App {
                     self.win.busy = None;
                     let what = match (on, &result) {
                         (_, Err(e)) => e.clone(),
-                        (true, Ok(n)) if !n.is_empty() => format!("{} {}. {n}", kind.name(), l(en, "connected", "tersambung")),
-                        (true, _) => format!("{} {}", kind.name(), l(en, "connected", "tersambung")),
-                        (false, _) => format!("{} {}", kind.name(), l(en, "disconnected", "dilepas")),
+                        (true, Ok(n)) if !n.is_empty() => format!("{} {}. {n}", kind.name(), l(en, "may use Wisp", "boleh memakai Wisp")),
+                        (true, _) => format!("{} {}", kind.name(), l(en, "may use Wisp", "boleh memakai Wisp")),
+                        (false, _) => format!("{} {}", kind.name(), l(en, "can no longer use Wisp", "tidak lagi bisa memakai Wisp")),
                     };
                     self.flash(&what);
                     self.refresh_agents();
@@ -846,8 +992,13 @@ impl App {
                     }
                 },
                 Job::Update(u) => {
-                    self.win.checked = u.is_none();
-                    if let Some((v, url, asset)) = &u {
+                    self.win.checked = matches!(u, Ok(None));
+                    self.win.note.clear();
+                    if u.is_err() && !self.settings.is_null() && self.win.page == sw::Page::About {
+                        self.flash(l(en, "GitHub did not answer. Check the internet and try again", "GitHub tidak menjawab. Cek internet lalu coba lagi"));
+                    }
+                    self.refresh_window();
+                    if let Ok(Some((v, url, asset))) = &u {
                         self.update_asset = asset.clone();
                         self.win.update = Some(v.clone());
                         if self.island.update.is_none() {
@@ -856,11 +1007,41 @@ impl App {
                         self.island.update = Some((v.clone(), url.clone()));
                     }
                 }
-                Job::Note(n) => self.island.push_toast(ToastKind::Info, "Wisp", &n),
+                Job::Phone => self.island.transfer.phones = 1,
+                Job::Received(file, what) => {
+                    self.island.transfer.phones = 1;
+                    let title = if file { l(en, "File from your phone", "File dari HP") } else { l(en, "Note from your phone", "Catatan dari HP") };
+                    self.island.push_toast_to(ToastKind::File, title, &what, Some(Tab::Transfer));
+                }
+                Job::Hotspot(r) => {
+                    self.island.transfer.hotspot_busy = false;
+                    match r {
+                        // Transfer was turned off while it started.
+                        Ok(_) if self.server.is_none() => {}
+                        Ok(h) => {
+                            // The link must use the hotspot's own address.
+                            self.set_transfer(false);
+                            let hs = Some((h.ssid.clone(), h.pass.clone()));
+                            self.hotspot = Some(h);
+                            self.set_transfer(true);
+                            self.island.transfer.hotspot = hs;
+                        }
+                        Err(e) => self.island.answer(ToastKind::Warn, "Hotspot", &e),
+                    }
+                }
                 Job::Weather(w) => {
                     if w.is_some() {
                         self.island.day.weather = w;
+                    } else {
+                        // Offline: try again soon, and drop what is hours old.
+                        self.weather_missed += 1;
+                        self.weather_at = clock() - 28.0 * 60.0;
+                        if self.weather_missed > 60 {
+                            self.island.day.weather = None;
+                        }
+                        continue;
                     }
+                    self.weather_missed = 0;
                 }
             }
         }
@@ -868,8 +1049,9 @@ impl App {
 
     fn on_inbox(&mut self) {
         let en = self.island.en();
-        for cmd in crate::agent::drain(&self.dir) {
-            if let crate::agent::Command::DropFile { path, message, open } = &cmd {
+        for msg in crate::agent::drain(&self.dir) {
+            let cmd = &msg.cmd;
+            if let crate::agent::Command::DropFile { path, message, open } = cmd {
                 let p = PathBuf::from(path);
                 if let Some(item) = self.shelf.lock().unwrap().add_file(&p, false) {
                     let body = message.clone().unwrap_or_else(|| item.name.clone());
@@ -883,21 +1065,21 @@ impl App {
                     self.island.expanded = true;
                 }
                 self.sync_shelf();
-            } else if let crate::agent::Command::Todo { title, daily, at } = &cmd {
+            } else if let crate::agent::Command::Todo { title, daily, at } = cmd {
                 if self.day.add(title, *daily, *at).is_some() {
                     let body = match at {
                         Some(t) => format!("{} · {}", crate::day::hhmm(*t), title),
                         None => title.clone(),
                     };
-                    self.island.push_toast_to(ToastKind::Agent, l(en, "Added to to-do", "Masuk ke daftar tugas"), &body, Some(Tab::Today));
+                    self.island.push_toast_to(ToastKind::of(msg.from.as_deref().unwrap_or("")), l(en, "Added to to-do", "Masuk ke daftar tugas"), &body, Some(Tab::Today));
                     self.day_changed();
                 }
-            } else if let crate::agent::Command::Note { text, .. } = &cmd {
+            } else if let crate::agent::Command::Note { text, .. } = cmd {
                 self.shelf.lock().unwrap().add_note(text, false);
                 self.sync_shelf();
-                self.island.apply_agent(cmd);
+                self.island.apply_agent(msg);
             } else {
-                self.island.apply_agent(cmd);
+                self.island.apply_agent(msg);
             }
         }
         // Agent Pulse changes also arrive through this ping.
@@ -908,13 +1090,19 @@ impl App {
     fn pulse_changed(&mut self) {
         let en = self.island.en();
         self.island.pulse = crate::pulse::load_all(&self.dir);
+        for i in 0..3 {
+            if !self.island.cfg.follows(i) {
+                self.island.pulse[i] = Default::default();
+            }
+        }
         self.island.choose_source();
         let t = crate::pulse::now();
         for i in 0..3 {
             let low = self.island.pulse[i].low(t, self.island.cfg.pulse_alert);
             if low && !self.was_low[i] {
                 let w = self.island.pulse[i].lowest(t).map(|w| format!("{} {}% {}", crate::pulse::window_name(&w.label, en), w.left, l(en, "left", "tersisa"))).unwrap_or_default();
-                self.island.push_toast_to(ToastKind::Warn, &format!("{} {}", crate::pulse::SOURCES[i], l(en, "quota low", "kuota menipis")), &w, Some(Tab::Agent));
+                let kind = if i < 2 { ToastKind::of(crate::pulse::SOURCES[i]) } else { ToastKind::Warn };
+                self.island.push_toast_to(kind, &format!("{} {}", crate::pulse::SOURCES[i], l(en, "quota low", "kuota menipis")), &w, Some(Tab::Agent));
             }
             self.was_low[i] = low;
         }
@@ -922,7 +1110,9 @@ impl App {
 
     /// New state from the agent watcher: who works, who just finished.
     fn on_agents(&mut self) {
-        let Some(r) = self.live.lock().ok().and_then(|mut o| o.take()) else { return };
+        let Some(mut r) = self.live.lock().ok().and_then(|mut o| o.take()) else { return };
+        self.sessions = r.sessions.clone();
+        r.sessions.retain(|s| self.island.cfg.follows(s.slot));
         let en = self.island.en();
         let now = crate::pulse::now();
         if let Some(q) = &r.codex_quota {
@@ -940,7 +1130,7 @@ impl App {
                     if self.island.cfg.agent_done && now.saturating_sub(since) >= AGENT_DONE_AFTER {
                         let title = format!("{} {}", crate::pulse::SOURCES[s.slot], l(en, "is done", "selesai"));
                         let body = format!("{} · {}", s.name, crate::pulse::span_in(now - since, en));
-                        self.island.push_toast_to(ToastKind::Agent, &title, &body, Some(Tab::Agent));
+                        self.island.push_toast_to(ToastKind::of(crate::pulse::SOURCES[s.slot]), &title, &body, Some(Tab::Agent));
                     }
                 }
                 _ => {}
@@ -1000,19 +1190,17 @@ impl App {
 
     fn set_transfer(&mut self, on: bool) {
         if on {
-            let (h, en) = (self.hwnd as usize, self.island.en());
+            let h = self.hwnd as usize;
             let jobs = self.jobs.clone();
             let ev: Arc<dyn Fn(crate::transfer::Event) + Send + Sync> = Arc::new(move |e| {
-                let note = match e {
-                    crate::transfer::Event::Received { name, size, .. } => format!("{} {name} ({})", l(en, "Received", "Diterima"), render::format_size(size)),
-                    crate::transfer::Event::Note { text } => format!("{} {}", l(en, "Note:", "Catatan:"), text.chars().take(80).collect::<String>()),
-                    crate::transfer::Event::PhoneSeen => String::new(),
-                    crate::transfer::Event::Changed => String::new(),
+                let job = match e {
+                    crate::transfer::Event::Received { name, size, .. } => Some(Job::Received(true, format!("{name} · {}", render::format_size(size)))),
+                    crate::transfer::Event::Note { text } => Some(Job::Received(false, text)),
+                    crate::transfer::Event::PhoneSeen => Some(Job::Phone),
+                    crate::transfer::Event::Changed => None,
                 };
-                if let Ok(mut q) = jobs.lock() {
-                    if !note.is_empty() {
-                        q.push(Job::Note(note));
-                    }
+                if let (Some(j), Ok(mut q)) = (job, jobs.lock()) {
+                    q.push(j);
                 }
                 post(h as HWND, APP_TRANSFER, 0, 0);
             });
@@ -1088,12 +1276,18 @@ impl App {
                             (Some(p), _) => util::reveal(p),
                             (None, Some(n)) => {
                                 util::set_clipboard_text(self.hwnd, n);
-                                self.island.push_toast(ToastKind::Info, l(en, "Note copied", "Catatan disalin"), &it.name);
+                                self.island.answer(ToastKind::Info, l(en, "Note copied", "Catatan disalin"), &it.name);
                             }
                             _ => {}
                         }
                     }
                 }
+                Effect::OpenDownloads => {
+                    if let Some(d) = watch::downloads_dir() {
+                        util::shell_open(&d.display().to_string());
+                    }
+                }
+                Effect::Reveal(p) => util::reveal(&p),
                 Effect::RemoveShelfItem(id) => {
                     self.shelf.lock().unwrap().remove(&id);
                     self.sync_shelf();
@@ -1103,30 +1297,26 @@ impl App {
                 }
                 Effect::PickFileForShelf => deferred = Some(Deferred::PickShelfFile),
                 Effect::Hotspot => {
-                    if self.hotspot.is_none() {
-                        match hotspot::Hotspot::start() {
-                            Ok(h) => {
-                                self.island.transfer.hotspot = Some((h.ssid.clone(), h.pass.clone()));
-                                self.hotspot = Some(h);
-                                // Restart the server so the link uses the hotspot address.
-                                self.set_transfer(false);
-                                let hs = self.island.transfer.hotspot.clone();
-                                self.set_transfer(true);
-                                self.island.transfer.hotspot = hs;
-                            }
-                            Err(e) => self.island.push_toast(ToastKind::Warn, "Hotspot", &e),
-                        }
+                    if self.hotspot.is_some() {
+                        // Back to the Wi-Fi this PC is on.
+                        self.set_transfer(false);
+                        self.set_transfer(true);
+                    } else if !self.island.transfer.hotspot_busy {
+                        self.island.transfer.hotspot_busy = true;
+                        self.spawn(move || Job::Hotspot(hotspot::Hotspot::start(en)));
                     }
                 }
                 Effect::SetAudioOut(id) => {
                     if !audio::set_default_output(&id) {
-                        self.island.push_toast(ToastKind::Warn, l(en, "Sound output", "Output suara"), l(en, "Windows did not switch the device", "Windows tidak mengganti perangkat"));
+                        self.island.answer(ToastKind::Warn, l(en, "Sound output", "Output suara"), l(en, "Windows did not switch the device", "Windows tidak mengganti perangkat"));
                     }
                 }
                 Effect::ToggleMic => {
                     if let Some(m) = self.audio.toggle_mic() {
                         self.island.mic_muted = Some(m);
                         self.island.show_hud(Hud::Mic { muted: m });
+                    } else {
+                        self.island.answer(ToastKind::Warn, l(en, "Microphone", "Mikrofon"), l(en, "No microphone found", "Mikrofon tidak ditemukan"));
                     }
                 }
                 Effect::Ping => self.spawn(|| Job::Ping(system::ping())),
@@ -1139,20 +1329,23 @@ impl App {
                     let r = system::screenshot(&mon, self.hwnd);
                     self.show(true);
                     match r {
-                        Ok(p) => self.island.push_toast(ToastKind::Done, l(en, "Screenshot saved and copied", "Tangkapan disimpan dan disalin"), &p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-                        Err(e) => self.island.push_toast(ToastKind::Warn, l(en, "Screenshot", "Tangkapan layar"), &e),
+                        Ok(p) => self.island.answer(ToastKind::Done, l(en, "Screenshot saved and copied", "Tangkapan disimpan dan disalin"), &p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                        Err(e) => self.island.answer(ToastKind::Warn, l(en, "Screenshot", "Tangkapan layar"), &e),
                     }
                 }
                 Effect::Lock => system::lock(),
                 Effect::Sleep => system::sleep(),
                 Effect::Voice => {
-                    if !self.island.cfg.voice {
-                        self.island.cfg.voice = true;
-                        self.save();
-                        self.apply_hotkeys();
+                    self.voice_press(false);
+                }
+                Effect::VoiceCancel => self.voice.cancel(),
+                Effect::Follow(slot) => {
+                    self.pulse_changed();
+                    self.island.agents = self.sessions.iter().filter(|s| self.island.cfg.follows(s.slot)).cloned().collect();
+                    self.working.clear();
+                    if self.island.cfg.follows(slot) {
+                        self.sync_quota(slot);
                     }
-                    let (m, lang) = (self.island.cfg.voice_model.clone(), self.island.cfg.voice_language.clone());
-                    self.voice.toggle(&m, &lang, clock());
                 }
                 Effect::OpenSettings => {
                     let h = self.hwnd;
@@ -1208,6 +1401,7 @@ impl App {
         let today = format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay);
         if self.day.roll(&today) {
             self.day.save();
+            self.island.focus.rounds = 0;
         }
         let utc = util::utc_minutes();
         let mine = util::local_offset();
@@ -1252,6 +1446,9 @@ impl App {
             return false;
         }
         let first = self.last_minute < 0;
+        // After sleep several minutes have passed; none of their reminders
+        // may be lost.
+        let since = if now_min > self.last_minute { self.last_minute + 1 } else { 0 };
         self.last_minute = now_min;
         self.update_clock();
         self.refresh_day();
@@ -1260,7 +1457,7 @@ impl App {
         }
         let en = self.island.en();
         let now = clock();
-        let due: Vec<String> = self.day.todos.iter().filter(|x| !x.done && x.at == Some(now_min)).map(|x| x.title.clone()).collect();
+        let due: Vec<String> = self.day.todos.iter().filter(|x| !x.done && x.at.is_some_and(|at| (since..=now_min).contains(&at))).map(|x| x.title.clone()).collect();
         for title in due {
             self.island.push_toast_to(ToastKind::Info, l(en, "Reminder", "Pengingat"), &title, Some(Tab::Today));
         }
@@ -1520,6 +1717,7 @@ impl App {
     }
 
     fn activate(&mut self) {
+        self.note_front();
         unsafe {
             SetForegroundWindow(self.hwnd);
         }
@@ -1541,6 +1739,7 @@ impl App {
         }
         let mut dirty = self.minute_tick();
         self.update_monitor();
+        self.note_front();
         let now = clock();
         if self.trim && !self.island.expanded && !self.island.animating() && self.settings.is_null() {
             self.trim = false;
@@ -1552,7 +1751,7 @@ impl App {
         let hide = front == system::Front::Fullscreen && self.island.cfg.hide_in_fullscreen && !self.island.expanded;
         self.island.hidden_fullscreen = hide;
         let important = matches!(self.island.compact(), Compact::Voice | Compact::Toast);
-        dirty |= self.show(!hide || important);
+        dirty |= self.show(if self.away { self.island.compact() == Compact::Voice } else { !hide || important });
         let peek = self.manual_peek || (front == system::Front::Maximized && self.island.cfg.compact_when_maximized);
         if peek != self.island.peek {
             self.island.peek = peek;
@@ -1589,6 +1788,9 @@ impl App {
                 self.win.scroll = 0;
                 if p == sw::Page::Agent {
                     self.refresh_agents();
+                }
+                if p == sw::Page::Voice {
+                    self.win.mic = self.audio.mic_name();
                 }
             }
             WinAction::Do(act) => {
@@ -1629,6 +1831,21 @@ impl App {
                 self.island.cfg.voice_language = l;
                 self.save();
             }
+            WinAction::VoiceKeys(k) => {
+                self.island.cfg.voice_keys = k;
+                self.save();
+                self.apply_hotkeys();
+            }
+            WinAction::VoiceTry => self.voice_press(true),
+            WinAction::VoiceDownload => {
+                self.voice.download(&self.island.cfg.voice_model, en);
+                self.on_voice();
+            }
+            WinAction::MicSettings => util::shell_open("ms-settings:sound"),
+            WinAction::CopyExample => {
+                util::set_clipboard_text(self.settings, l(en, "Use Wisp to show a banner that says hello, and add \"drink water\" to my to-do list.", "Pakai Wisp untuk menampilkan banner halo, dan tambahkan \"minum air\" ke daftar tugasku."));
+                self.flash(l(en, "Copied. Paste it into a new session of your agent", "Disalin. Tempel di sesi baru agent-mu"));
+            }
             WinAction::TranslateTo(t) => {
                 self.island.cfg.translate_to = t;
                 self.island.lyrics.translated.clear();
@@ -1652,12 +1869,14 @@ impl App {
                 self.flash(l(en, "Checking…", "Mengecek…"));
             }
             WinAction::ShowIsland => {
+                self.away = false;
                 self.show(true);
                 self.island.expanded = true;
                 self.activate();
             }
             WinAction::ReplayTour => {
                 self.island.tour = Some(0);
+                self.away = false;
                 self.show(true);
             }
             WinAction::TransferToggle => {
@@ -1945,8 +2164,7 @@ fn run_deferred(d: Deferred) {
             match id {
                 1 => {
                     with_app(|a| {
-                        let v = !a.visible;
-                        a.show(v);
+                        a.toggle_island();
                     });
                 }
                 2 => open_settings_window(),
@@ -1964,9 +2182,9 @@ fn run_deferred(d: Deferred) {
             let (h, what) = (crate::agents::Home::from_env(), k.name());
             let desc = h.as_ref().map(|h| crate::agents::describe(k, h)).unwrap_or_default();
             let text = if en {
-                format!("Connect {what} to Wisp?\n\n{desc}\n\nYou can undo this any time with Disconnect. Wisp never reads sign-in files.")
+                format!("Let {what} use Wisp?\n\n{desc}\n\nTurn the switch off to undo this. Wisp never reads sign-in files.")
             } else {
-                format!("Sambungkan {what} ke Wisp?\n\n{desc}\n\nBisa dibatalkan kapan saja dengan Lepas. Wisp tidak pernah membaca file login.")
+                format!("Izinkan {what} memakai Wisp?\n\n{desc}\n\nMatikan sakelarnya untuk membatalkan. Wisp tidak pernah membaca file login.")
             };
             let (t, title) = (wide(&text), wide("Wisp"));
             let yes = unsafe { MessageBoxW(hwnd, t.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) } == IDYES;
@@ -2001,6 +2219,9 @@ fn run_deferred(d: Deferred) {
                         a.update_monitor();
                         a.update_clock();
                         a.refresh_day();
+                        a.pulse_changed();
+                        shell::set_autostart(a.island.cfg.autostart, &util::exe_path());
+                        a.island.autostart = a.island.cfg.autostart;
                         a.paint_frame();
                         a.dirty = true;
                         a.flash(l(a.island.en(), "Settings imported", "Pengaturan diimpor"));
@@ -2013,7 +2234,7 @@ fn run_deferred(d: Deferred) {
             if let Some(p) = shell::save_file(hwnd, l(en, "Export settings", "Ekspor pengaturan"), "wisp-settings.json", &[("Wisp settings", "*.json")]) {
                 with_app(|a| {
                     let ok = a.island.cfg.save_to(&p).is_ok();
-                    a.flash(if ok { l(a.island.en(), "Settings exported", "Pengaturan diekspor") } else { "Error" });
+                    a.flash(if ok { l(a.island.en(), "Settings exported", "Pengaturan diekspor") } else { l(a.island.en(), "The file could not be written there", "File tidak bisa ditulis di sana") });
                 });
             }
         }
@@ -2119,7 +2340,11 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             Some(())
         }
         WM_MOUSEACTIVATE => {
-            let expanded = with_app(|a| a.island.expanded).unwrap_or(false);
+            let expanded = with_app(|a| {
+                a.note_front();
+                a.island.expanded
+            })
+            .unwrap_or(false);
             return if expanded { MA_ACTIVATE as LRESULT } else { MA_NOACTIVATE as LRESULT };
         }
         WM_ACTIVATE => with_app(|a| {
@@ -2155,11 +2380,12 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
         }),
         WM_HOTKEY => with_app(|a| {
             if w as i32 == HOTKEY_VOICE {
-                let (m, lang) = (a.island.cfg.voice_model.clone(), a.island.cfg.voice_language.clone());
-                a.voice.toggle(&m, &lang, clock());
+                voice::mask_alt();
+                a.voice_press(false);
+            } else if w as i32 == HOTKEY_CANCEL {
+                a.voice.cancel();
             } else if w as i32 == HOTKEY_TOGGLE {
-                let v = !a.visible;
-                a.show(v);
+                a.toggle_island();
             }
         }),
         APP_MEDIA => with_app(|a| {
@@ -2190,11 +2416,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             a.dirty = true;
         }),
         APP_TOGGLE => with_app(|a| {
-            let v = !a.visible;
-            a.show(v);
-            if v {
-                a.dirty = true;
-            }
+            a.toggle_island();
         }),
         APP_QUIT => {
             unsafe { PostQuitMessage(0) };
@@ -2210,6 +2432,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 deferred = Some(Deferred::TrayMenu);
             } else if event == WM_LBUTTONUP {
                 with_app(|a| {
+                    a.away = false;
                     a.show(true);
                     a.island.expanded = !a.island.expanded;
                     if a.island.expanded {
@@ -2221,32 +2444,18 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             Some(())
         }
         APP_DOWNLOADS => with_app(|a| {
-            a.island.downloads = a.downloads.lock().map(|d| d.clone()).unwrap_or_default();
+            let feed = a.downloads.lock().map(|mut d| watch::Feed { live: d.live.clone(), done: std::mem::take(&mut d.done) }).unwrap_or_default();
+            a.island.downloads = feed.live;
+            for (path, size) in feed.done {
+                a.island.downloaded(path, size);
+            }
             a.dirty = true;
         }),
         APP_PRIVACY => with_app(|a| {
             a.island.privacy = a.privacy.lock().map(|p| *p).unwrap_or_default();
             a.dirty = true;
         }),
-        APP_VOICE => with_app(|a| {
-            let st = a.voice.state.lock().map(|s| s.clone()).unwrap_or_default();
-            let en = a.island.en();
-            match &st {
-                Voice::Done(t) => {
-                    a.island.voice = Voice::Idle;
-                    a.island.push_toast(ToastKind::Done, l(en, "Typed", "Diketik"), t);
-                }
-                Voice::Failed(e) => {
-                    a.island.voice = Voice::Idle;
-                    a.island.push_toast(ToastKind::Warn, l(en, "Voice typing", "Ketik suara"), e);
-                }
-                Voice::Listening { since, .. } => {
-                    a.island.voice = Voice::Listening { level: a.voice.level(), since: *since };
-                }
-                other => a.island.voice = other.clone(),
-            }
-            a.dirty = true;
-        }),
+        APP_VOICE => with_app(|a| a.on_voice()),
         APP_AGENTS => with_app(|a| {
             a.on_agents();
             a.dirty = true;
@@ -2257,7 +2466,6 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
         }),
         APP_TRANSFER => with_app(|a| {
             a.sync_shelf();
-            a.island.transfer.phones = a.island.transfer.phones.max(1);
             a.on_jobs();
             a.dirty = true;
         }),

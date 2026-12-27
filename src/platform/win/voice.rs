@@ -1,29 +1,51 @@
 //! Voice typing: record from the microphone, transcribe locally with
-//! whisper.cpp in a separate process, then type the text into the app in
-//! front. The engine is downloaded on first use; audio never leaves the PC.
+//! whisper.cpp in a separate process, then type the text into the app the
+//! person was working in. The engine is downloaded once; audio never leaves
+//! the PC and is not kept.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::Media::Audio::*;
+use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_INFORMATION};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow};
 
 use super::util::post;
-use crate::island::model::Voice as State;
+use crate::island::model::{Voice as State, l};
 
 const ENGINE_URL: &str = "https://github.com/ggml-org/whisper.cpp/releases/download/v1.7.6/whisper-bin-x64.zip";
 const RATE: u32 = 16_000;
-const MAX_SECONDS: usize = 90;
+/// Samples in one step of 100 ms.
+const CHUNK: usize = 1600;
+const MAX_SECONDS: usize = 120;
+
+/// What to do with the next recording.
+#[derive(Clone, Debug)]
+pub struct Order {
+    pub model: String,
+    pub language: String,
+    /// The window to type into; `None` only shows the text (the Try button).
+    pub target: Option<usize>,
+    /// Stop by itself after a pause.
+    pub auto_stop: bool,
+    pub en: bool,
+}
 
 pub struct Voice {
     pub state: Arc<Mutex<State>>,
     recording: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
     dir: PathBuf,
     hwnd: usize,
     msg: u32,
+}
+
+fn model_file(dir: &Path, model: &str) -> PathBuf {
+    dir.join(format!("ggml-{model}-q5_1.bin"))
 }
 
 fn model_url(model: &str) -> String {
@@ -47,11 +69,100 @@ fn find_cli(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Decides from the loudness of each 100 ms step whether someone speaks.
+/// The room's own noise is learned, so a quiet or a noisy microphone both work.
+struct Ear {
+    floor: f32,
+    loud: u32,
+    /// Steps since the last speech.
+    quiet: u32,
+    steps: u32,
+}
+
+#[derive(Debug, PartialEq)]
+enum Heard {
+    GoOn,
+    /// Speech, then a pause.
+    Finished,
+    /// Nobody spoke at all.
+    Nothing,
+}
+
+impl Ear {
+    fn new() -> Self {
+        Self { floor: 0.02, loud: 0, quiet: 0, steps: 0 }
+    }
+
+    fn spoke(&self) -> bool {
+        self.loud >= 2
+    }
+
+    fn step(&mut self, rms: f32, auto_stop: bool) -> Heard {
+        self.steps += 1;
+        // Bluetooth headsets send plain zeros while they start; that says
+        // nothing about the room.
+        if rms > 0.00002 {
+            self.floor = if rms < self.floor { rms } else { self.floor + (rms - self.floor).min(0.02) * 0.0005 };
+        }
+        if rms > (self.floor * 3.0).max(0.0035) {
+            self.loud += 1;
+            self.quiet = 0;
+        } else {
+            self.quiet += 1;
+        }
+        if self.spoke() {
+            if auto_stop && self.quiet >= 25 { Heard::Finished } else { Heard::GoOn }
+        } else if self.steps >= 100 {
+            Heard::Nothing
+        } else {
+            Heard::GoOn
+        }
+    }
+}
+
+fn rms(chunk: &[i16]) -> f32 {
+    if chunk.is_empty() {
+        return 0.0;
+    }
+    let n = chunk.len() as f32;
+    let mean = chunk.iter().map(|&s| s as f32).sum::<f32>() / n;
+    (chunk.iter().map(|&s| (s as f32 - mean).powi(2)).sum::<f32>() / n).sqrt() / 32768.0
+}
+
+/// Brings a quiet microphone up to a level the model hears well.
+fn amplify(samples: &mut [i16]) {
+    let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0) as f32;
+    let gain = (29_000.0 / peak.max(1.0)).min(12.0);
+    if gain > 1.1 {
+        for s in samples {
+            *s = (*s as f32 * gain) as i16;
+        }
+    }
+}
+
+/// The model writes sounds as "[Music]" or "(coughs)"; those are not words.
+fn clean(raw: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0u32;
+    for ch in raw.replace(['\r', '\n'], " ").chars() {
+        match ch {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            '♪' | '*' => {}
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let text = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().any(char::is_alphanumeric) { text } else { String::new() }
+}
+
 impl Voice {
     pub fn new(data: &Path, hwnd: usize, msg: u32) -> Self {
         Self {
             state: Arc::new(Mutex::new(State::Idle)),
             recording: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
             level: Arc::new(AtomicU32::new(0)),
             dir: data.join("voice"),
             hwnd,
@@ -60,28 +171,32 @@ impl Voice {
     }
 
     pub fn ready(&self, model: &str) -> bool {
-        find_cli(&self.dir.join("engine")).is_some() && self.dir.join(format!("ggml-{model}-q5_1.bin")).is_file()
+        find_cli(&self.dir.join("engine")).is_some() && model_file(&self.dir, model).is_file()
     }
 
     pub fn level(&self) -> f32 {
         self.level.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
-    /// First press: prepare and start listening. Second press: stop and type.
-    pub fn toggle(&self, model: &str, language: &str, now: f64) {
-        if self.recording.load(Ordering::Relaxed) {
-            self.recording.store(false, Ordering::Relaxed);
-            return;
-        }
-        let busy = matches!(*self.state.lock().unwrap(), State::Preparing(_) | State::Transcribing);
-        if busy {
-            return;
-        }
-        let (state, recording, level) = (self.state.clone(), self.recording.clone(), self.level.clone());
-        let (dir, model, language, hwnd, msg) = (self.dir.clone(), model.to_string(), language.to_string(), self.hwnd, self.msg);
-        let target = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as usize;
-        let ready = self.ready(&model);
-        recording.store(true, Ordering::Relaxed);
+    pub fn busy(&self) -> bool {
+        !matches!(*self.state.lock().unwrap(), State::Idle)
+    }
+
+    /// Ends the recording and writes what was said.
+    pub fn finish(&self) {
+        self.recording.store(false, Ordering::Relaxed);
+    }
+
+    /// Ends the recording and throws it away.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.recording.store(false, Ordering::Relaxed);
+    }
+
+    /// Runs `work` on its own thread; the island follows along through `state`.
+    fn spawn(&self, first: State, work: impl FnOnce(&dyn Fn(State)) -> State + Send + 'static) {
+        *self.state.lock().unwrap() = first;
+        let (state, hwnd, msg) = (self.state.clone(), self.hwnd, self.msg);
         let _ = std::thread::Builder::new().name("wisp-voice".into()).spawn(move || {
             let set = |s: State| {
                 if let Ok(mut st) = state.lock() {
@@ -89,38 +204,64 @@ impl Voice {
                 }
                 post(hwnd as HWND, msg, 0, 0);
             };
-            if !ready {
-                if let Err(e) = prepare(&dir, &model, &|p| set(State::Preparing(p))) {
-                    recording.store(false, Ordering::Relaxed);
-                    set(State::Failed(e));
-                    return;
-                }
+            let end = work(&set);
+            set(end);
+        });
+    }
+
+    /// Downloads the engine and the model. Recording waits for the next
+    /// press, so the microphone never opens by surprise minutes later.
+    pub fn download(&self, model: &str, en: bool) {
+        if self.busy() {
+            return;
+        }
+        let (dir, model) = (self.dir.clone(), model.to_string());
+        self.spawn(State::Preparing(0), move |set| match prepare(&dir, &model, en, &|p| set(State::Preparing(p))) {
+            Ok(()) => State::Ready,
+            Err(e) => State::Failed(e),
+        });
+    }
+
+    pub fn start(&self, order: Order, now: f64) {
+        if self.busy() {
+            return;
+        }
+        self.recording.store(true, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Relaxed);
+        self.level.store(0, Ordering::Relaxed);
+        let (recording, cancelled, level) = (self.recording.clone(), self.cancelled.clone(), self.level.clone());
+        let (dir, hwnd, msg) = (self.dir.clone(), self.hwnd, self.msg);
+        self.spawn(State::Listening { level: 0.0, since: now }, move |set| {
+            let en = order.en;
+            let heard = record(&recording, &level, order.auto_stop, en, &|| post(hwnd as HWND, msg, 0, 0));
+            recording.store(false, Ordering::Relaxed);
+            if cancelled.load(Ordering::Relaxed) {
+                return State::Idle;
             }
-            set(State::Listening { level: 0.0, since: now });
-            let samples = record(&recording, &level, hwnd, msg);
-            if samples.len() < RATE as usize / 3 {
-                set(State::Idle);
-                return;
-            }
+            let mut samples = match heard {
+                Ok(s) => s,
+                Err(e) => return State::Failed(e),
+            };
             set(State::Transcribing);
-            match transcribe(&dir, &model, &language, &samples) {
-                Ok(text) if !text.is_empty() => {
-                    type_text(target, &text);
-                    set(State::Done(text));
-                }
-                Ok(_) => set(State::Idle),
-                Err(e) => set(State::Failed(e)),
-            }
+            amplify(&mut samples);
+            let text = match transcribe(&dir, &order.model, &order.language, &samples, en) {
+                Ok(t) if t.is_empty() => return State::Failed(l(en, "No words were recognised. Speak a little closer to the microphone.", "Tidak ada kata yang dikenali. Bicara sedikit lebih dekat ke mikrofon.").into()),
+                Ok(t) => t,
+                Err(e) => return State::Failed(e),
+            };
+            let typed = order.target.is_none_or(|t| type_text(t, &text));
+            State::Done { text, typed }
         });
     }
 }
 
-fn prepare(dir: &Path, model: &str, progress: &dyn Fn(u8)) -> Result<(), String> {
+fn prepare(dir: &Path, model: &str, en: bool, progress: &dyn Fn(u8)) -> Result<(), String> {
+    let offline = |e: String| format!("{} ({e})", l(en, "The download stopped. Check the internet and try again.", "Unduhan berhenti. Cek internet lalu coba lagi."));
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let engine = dir.join("engine");
     if find_cli(&engine).is_none() {
         let zip = dir.join("whisper-bin-x64.zip");
-        crate::net::download_to(ENGINE_URL, &zip, &|p| progress(p / 4))?;
+        crate::net::download_to(ENGINE_URL, &zip, &|p| progress(p / 10)).map_err(offline)?;
         std::fs::create_dir_all(&engine).map_err(|e| e.to_string())?;
         // tar.exe ships with Windows 10 1803 and later and reads zip files.
         let tar = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("System32").join("tar.exe");
@@ -131,66 +272,110 @@ fn prepare(dir: &Path, model: &str, progress: &dyn Fn(u8)) -> Result<(), String>
         let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
         let _ = std::fs::remove_file(&zip);
         if !ok || find_cli(&engine).is_none() {
-            return Err("Could not unpack the voice engine".into());
+            return Err(l(en, "The voice engine could not be unpacked.", "Mesin suara gagal dibuka dari arsipnya.").into());
         }
     }
-    let m = dir.join(format!("ggml-{model}-q5_1.bin"));
+    let m = model_file(dir, model);
     if !m.is_file() {
-        crate::net::download_to(&model_url(model), &m, &|p| progress(25 + p * 3 / 4))?;
+        crate::net::download_to(&model_url(model), &m, &|p| progress(10 + (p as u32 * 9 / 10) as u8)).map_err(offline)?;
     }
     Ok(())
 }
 
-/// Records 16 kHz mono PCM until `recording` turns false or the limit hits.
-fn record(recording: &AtomicBool, level: &AtomicU32, hwnd: usize, msg: u32) -> Vec<i16> {
-    const CHUNK: usize = 1600; // 100 ms
+/// Records 16 kHz mono until `recording` turns false, the speaker pauses or
+/// the limit hits. The error says what went wrong in plain words.
+fn record(recording: &AtomicBool, level: &AtomicU32, auto_stop: bool, en: bool, redraw: &dyn Fn()) -> Result<Vec<i16>, String> {
     let mut out: Vec<i16> = Vec::new();
-    unsafe {
-        let fmt = WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
-        let mut h: HWAVEIN = std::ptr::null_mut();
-        if waveInOpen(&mut h, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 {
-            recording.store(false, Ordering::Relaxed);
-            return out;
+    let mut ear = Ear::new();
+    let mut heard = |out: &mut Vec<i16>, chunk: &[i16]| {
+        out.extend_from_slice(chunk);
+        let r = rms(chunk);
+        // Loudness as the ear feels it, so normal speech fills the meter.
+        level.store(((r * 6.0).sqrt().min(1.0) * 1000.0) as u32, Ordering::Relaxed);
+        redraw();
+        ear.step(r, auto_stop)
+    };
+    let mut end = Heard::GoOn;
+    // The build's own test speaks through a file, not through a microphone.
+    if let Some(f) = std::env::var_os("WISP_VOICE_WAV") {
+        let bytes = std::fs::read(f).map_err(|e| e.to_string())?;
+        let pcm: Vec<i16> = bytes.get(44..).unwrap_or(&[]).chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        for chunk in pcm.chunks(CHUNK).chain(std::iter::repeat_n(&[3i16; CHUNK][..], 120)) {
+            if end != Heard::GoOn || !recording.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            end = heard(&mut out, chunk);
         }
-        let mut bufs: Vec<Vec<i16>> = (0..4).map(|_| vec![0i16; CHUNK]).collect();
-        let mut hdrs: Vec<WAVEHDR> = bufs
-            .iter_mut()
-            .map(|b| WAVEHDR { lpData: b.as_mut_ptr() as *mut u8, dwBufferLength: (CHUNK * 2) as u32, ..std::mem::zeroed() })
-            .collect();
-        let size = std::mem::size_of::<WAVEHDR>() as u32;
-        for hd in hdrs.iter_mut() {
-            waveInPrepareHeader(h, hd, size);
-            waveInAddBuffer(h, hd, size);
-        }
-        waveInStart(h);
-        let mut tick = 0u32;
-        while recording.load(Ordering::Relaxed) && out.len() < RATE as usize * MAX_SECONDS {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            for (i, hd) in hdrs.iter_mut().enumerate() {
-                if hd.dwFlags & WHDR_DONE != 0 {
-                    let n = (hd.dwBytesRecorded / 2) as usize;
-                    let chunk = &bufs[i][..n];
-                    out.extend_from_slice(chunk);
-                    let peak = chunk.iter().map(|s| s.unsigned_abs() as u32).max().unwrap_or(0);
-                    level.store((peak * 1000 / 32768).min(1000), Ordering::Relaxed);
-                    hd.dwFlags &= !WHDR_DONE;
-                    waveInAddBuffer(h, hd, size);
+    } else {
+        unsafe {
+            if waveInGetNumDevs() == 0 {
+                return Err(l(en, "No microphone found. Plug one in and try again.", "Mikrofon tidak ditemukan. Pasang dulu lalu coba lagi.").into());
+            }
+            let fmt = WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
+            let mut h: HWAVEIN = std::ptr::null_mut();
+            let code = waveInOpen(&mut h, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL);
+            if code != 0 {
+                return Err(format!("{} ({code})", l(en, "Windows did not open the microphone. Allow it in Settings > Privacy > Microphone.", "Windows tidak membuka mikrofon. Izinkan di Pengaturan > Privasi > Mikrofon.")));
+            }
+            let mut bufs: Vec<Vec<i16>> = (0..6).map(|_| vec![0i16; CHUNK]).collect();
+            let mut hdrs: Vec<WAVEHDR> = bufs
+                .iter_mut()
+                .map(|b| WAVEHDR { lpData: b.as_mut_ptr() as *mut u8, dwBufferLength: (CHUNK * 2) as u32, ..std::mem::zeroed() })
+                .collect();
+            let size = std::mem::size_of::<WAVEHDR>() as u32;
+            for hd in hdrs.iter_mut() {
+                waveInPrepareHeader(h, hd, size);
+                waveInAddBuffer(h, hd, size);
+            }
+            waveInStart(h);
+            // Buffers come back in the order they were handed out.
+            let mut next = 0;
+            let mut idle = 0;
+            let mut last_words = 6;
+            while out.len() < RATE as usize * MAX_SECONDS && end == Heard::GoOn {
+                let hd: &mut WAVEHDR = &mut hdrs[next];
+                if std::ptr::read_volatile(hd).dwFlags & WHDR_DONE == 0 {
+                    if !recording.load(Ordering::Relaxed) {
+                        // Let the step being recorded come in, so the last
+                        // word is not cut off.
+                        last_words -= 1;
+                        if last_words == 0 {
+                            break;
+                        }
+                    }
+                    idle += 1;
+                    if idle > 200 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                idle = 0;
+                let n = (hd.dwBytesRecorded / 2) as usize;
+                end = heard(&mut out, &bufs[next][..n.min(CHUNK)]);
+                hd.dwFlags &= !WHDR_DONE;
+                waveInAddBuffer(h, hd, size);
+                next = (next + 1) % bufs.len();
+                if !recording.load(Ordering::Relaxed) {
+                    break;
                 }
             }
-            tick += 1;
-            if tick % 4 == 0 {
-                post(hwnd as HWND, msg, 0, 0);
+            waveInReset(h);
+            for hd in hdrs.iter_mut() {
+                waveInUnprepareHeader(h, hd, size);
             }
+            waveInClose(h);
         }
-        recording.store(false, Ordering::Relaxed);
-        waveInStop(h);
-        waveInReset(h);
-        for hd in hdrs.iter_mut() {
-            waveInUnprepareHeader(h, hd, size);
-        }
-        waveInClose(h);
     }
-    out
+    let peak = out.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    if peak < 4 {
+        return Err(l(en, "The microphone sends no sound. Check that it is not muted and that Windows allows apps to use it.", "Mikrofon tidak mengirim suara. Pastikan tidak dibisukan dan diizinkan di pengaturan privasi Windows.").into());
+    }
+    if !ear.spoke() {
+        return Err(l(en, "I heard no speech. Press again and talk after the red dot appears.", "Tidak terdengar ucapan. Tekan lagi, lalu bicara setelah titik merah muncul.").into());
+    }
+    Ok(out)
 }
 
 fn wav(samples: &[i16]) -> Vec<u8> {
@@ -214,47 +399,174 @@ fn wav(samples: &[i16]) -> Vec<u8> {
     v
 }
 
-fn transcribe(dir: &Path, model: &str, language: &str, samples: &[i16]) -> Result<String, String> {
-    let cli = find_cli(&dir.join("engine")).ok_or("Voice engine missing")?;
+fn transcribe(dir: &Path, model: &str, language: &str, samples: &[i16], en: bool) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let broken = || l(en, "The voice engine did not run. Download it again in Settings > Voice typing.", "Mesin suara tidak jalan. Unduh ulang di Pengaturan > Ketik suara.").to_string();
+    let cli = find_cli(&dir.join("engine")).ok_or_else(broken)?;
     let file = std::env::temp_dir().join(format!("wisp-voice-{}.wav", std::process::id()));
     std::fs::write(&file, wav(samples)).map_err(|e| e.to_string())?;
-    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
-    let mut cmd = std::process::Command::new(&cli);
-    cmd.arg("-m").arg(dir.join(format!("ggml-{model}-q5_1.bin")))
+    // One thread per real core is fastest; the low priority keeps the PC smooth.
+    let threads = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(2, 8)).unwrap_or(4);
+    let out = std::process::Command::new(&cli)
+        .arg("-m").arg(model_file(dir, model))
         .arg("-f").arg(&file)
-        .arg("-l").arg(if language == "auto" { "auto" } else { language })
-        .arg("-t").arg(threads.to_string())
-        .args(["-nt", "-np"]);
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(0x0800_0000);
-    let out = cmd.output().map_err(|_| "Voice engine could not start".to_string());
+        .args(["-l", language, "-t", &threads.to_string(), "-nt", "-np", "-sns"])
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+        .output();
     let _ = std::fs::remove_file(&file);
-    let out = out?;
+    let out = out.map_err(|_| broken())?;
     if !out.status.success() {
-        return Err("Voice engine failed".into());
+        return Err(broken());
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let joined = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('[')).collect::<Vec<_>>().join(" ");
-    Ok(joined.trim().to_string())
+    Ok(clean(&String::from_utf8_lossy(&out.stdout)))
 }
 
-fn type_text(target: usize, text: &str) {
+/// The window someone works in right now, or 0 for Wisp itself, the desktop
+/// and the taskbar, which take no text.
+pub fn front_window() -> usize {
     unsafe {
-        if target != 0 {
-            windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(target as HWND);
-            std::thread::sleep(std::time::Duration::from_millis(60));
+        let h = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        if h.is_null() || pid == GetCurrentProcessId() {
+            return 0;
         }
-        let mut inputs = Vec::new();
-        for unit in text.encode_utf16() {
-            for up in [false, true] {
-                let mut i: INPUT = std::mem::zeroed();
-                i.r#type = INPUT_KEYBOARD;
-                i.Anonymous.ki = KEYBDINPUT { wVk: 0, wScan: unit, dwFlags: KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 };
-                inputs.push(i);
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(h, class.as_mut_ptr(), 64).max(0) as usize;
+        match String::from_utf16_lossy(&class[..n]).as_str() {
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => 0,
+            _ => h as usize,
+        }
+    }
+}
+
+fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
+    let mut i: INPUT = unsafe { std::mem::zeroed() };
+    i.r#type = INPUT_KEYBOARD;
+    i.Anonymous.ki = KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 };
+    i
+}
+
+fn send(keys: &[INPUT]) -> bool {
+    unsafe { SendInput(keys.len() as u32, keys.as_ptr(), std::mem::size_of::<INPUT>() as i32) == keys.len() as u32 }
+}
+
+/// Presses an unused key while Alt is down, so letting go of Alt after the
+/// shortcut does not open the app's menu bar.
+pub fn mask_alt() {
+    send(&[key(0xE8, 0, 0), key(0xE8, 0, KEYEVENTF_KEYUP)]);
+}
+
+/// Types into the window in front, or into `target` when Wisp itself is in
+/// front. False when no window can take the text.
+fn type_text(target: usize, text: &str) -> bool {
+    let nap = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    unsafe {
+        let mut to = front_window();
+        if to == 0 {
+            if target == 0 || IsWindow(target as HWND) == 0 {
+                return false;
+            }
+            SetForegroundWindow(target as HWND);
+            for _ in 0..10 {
+                nap(30);
+                to = front_window();
+                if to == target {
+                    break;
+                }
+            }
+            if to != target {
+                return false;
             }
         }
-        for chunk in inputs.chunks(200) {
-            SendInput(chunk.len() as u32, chunk.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        // The build's own test never types into someone's window.
+        if std::env::var_os("WISP_VOICE_WAV").is_some() && to != target {
+            return true;
         }
+        // Windows drops keys sent to a program run as administrator without
+        // saying so; such a program does not let itself be opened either.
+        let mut pid = 0;
+        GetWindowThreadProcessId(to as HWND, &mut pid);
+        let p = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
+        if p.is_null() {
+            return false;
+        }
+        CloseHandle(p);
+        // A shortcut key still held down would turn letters into commands.
+        let mods = [VK_MENU, VK_SHIFT, VK_CONTROL, VK_LWIN, VK_RWIN];
+        for _ in 0..60 {
+            if mods.iter().all(|&m| GetAsyncKeyState(m as i32) >= 0) {
+                break;
+            }
+            nap(25);
+        }
+        let mut keys = Vec::with_capacity(text.len() * 2 + 2);
+        for unit in text.encode_utf16().chain([' ' as u16]) {
+            keys.push(key(0, unit, KEYEVENTF_UNICODE));
+            keys.push(key(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+        // Small portions: some apps lose keys when hundreds arrive at once.
+        keys.chunks(40).all(|c| {
+            let ok = send(c);
+            nap(6);
+            ok
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(ear: &mut Ear, r: f32, n: usize, auto: bool) -> Heard {
+        for _ in 0..n {
+            let h = ear.step(r, auto);
+            if h != Heard::GoOn {
+                return h;
+            }
+        }
+        Heard::GoOn
+    }
+
+    #[test]
+    fn ear_stops_after_a_pause() {
+        for (room, voice) in [(0.0004, 0.006), (0.006, 0.05)] {
+            let mut e = Ear::new();
+            assert_eq!(run(&mut e, room, 10, true), Heard::GoOn);
+            assert_eq!(run(&mut e, voice, 300, true), Heard::GoOn);
+            assert_eq!(run(&mut e, room, 24, true), Heard::GoOn);
+            assert_eq!(run(&mut e, room, 1, true), Heard::Finished);
+        }
+        // Without auto stop only the person ends it.
+        let mut e = Ear::new();
+        run(&mut e, 0.001, 5, false);
+        run(&mut e, 0.05, 10, false);
+        assert_eq!(run(&mut e, 0.001, 500, false), Heard::GoOn);
+    }
+
+    #[test]
+    fn ear_gives_up_on_silence() {
+        for room in [0.0, 0.0004, 0.01] {
+            let mut e = Ear::new();
+            assert_eq!(run(&mut e, room, 200, true), Heard::Nothing);
+            assert_eq!(e.steps, 100);
+        }
+    }
+
+    #[test]
+    fn sounds_are_not_words() {
+        assert_eq!(clean(" [Music]\n (batuk) ♪ "), "");
+        assert_eq!(clean(" ...\n"), "");
+        assert_eq!(clean(" Halo,\n apa kabar? [tawa]\n"), "Halo, apa kabar?");
+    }
+
+    #[test]
+    fn quiet_speech_is_raised() {
+        let mut s = vec![0, 1000, -1000];
+        amplify(&mut s);
+        assert_eq!(s[1], 12_000);
+        let mut s = vec![30_000, -100];
+        amplify(&mut s);
+        assert_eq!(s[1], -100);
     }
 }

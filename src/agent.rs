@@ -27,6 +27,33 @@ pub enum Command {
     Todo { title: String, daily: bool, at: Option<i32> },
 }
 
+/// A command with the name of the agent that sent it, when it is known.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(flatten)]
+    pub cmd: Command,
+}
+
+/// The agent talking to this MCP server; it introduces itself once.
+static CLIENT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn client() -> Option<String> {
+    CLIENT.lock().ok().and_then(|c| c.clone())
+}
+
+/// A readable name for what an agent calls itself, such as "claude-code".
+fn client_name(raw: &str) -> String {
+    let r = raw.to_lowercase();
+    for (key, name) in [("claude-code", "Claude Code"), ("claude", "Claude"), ("codex", "Codex"), ("gemini", "Gemini CLI"), ("cursor", "Cursor")] {
+        if r.contains(key) {
+            return name.into();
+        }
+    }
+    clip(raw, 40)
+}
+
 fn inbox(dir: &Path) -> PathBuf {
     dir.join("inbox")
 }
@@ -40,12 +67,13 @@ pub fn enqueue(dir: &Path, cmd: &Command) -> Result<(), String> {
         .unwrap_or(0);
     let name = format!("{stamp:032}-{}.json", std::process::id());
     let tmp = folder.join(format!("{name}.part"));
-    std::fs::write(&tmp, serde_json::to_vec(cmd).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let msg = Message { from: client(), cmd: cmd.clone() };
+    std::fs::write(&tmp, serde_json::to_vec(&msg).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, folder.join(name)).map_err(|e| e.to_string())
 }
 
 /// Reads and removes queued commands, oldest first. Broken files are dropped.
-pub fn drain(dir: &Path) -> Vec<Command> {
+pub fn drain(dir: &Path) -> Vec<Message> {
     let Ok(rd) = std::fs::read_dir(inbox(dir)) else { return Vec::new() };
     let mut files: Vec<PathBuf> = rd
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -142,7 +170,7 @@ fn call(dir: &Path, name: &str, args: &Value) -> Result<String, String> {
         }
         "wisp_toast" => {
             let body = text_arg(args, "body").ok_or("body is required")?;
-            enqueue(dir, &Command::Toast { title: text_arg(args, "title").unwrap_or_else(|| "Agent".into()), body })?;
+            enqueue(dir, &Command::Toast { title: text_arg(args, "title").or_else(client).unwrap_or_else(|| "Agent".into()), body })?;
             Ok("Banner shown.".into())
         }
         "wisp_add_todo" => {
@@ -178,11 +206,16 @@ pub fn handle(dir: &Path, req: &Value) -> Option<Value> {
     let id = req.get("id")?.clone();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let result = match method {
-        "initialize" => json!({
+        "initialize" => {
+            if let (Some(n), Ok(mut c)) = (req.pointer("/params/clientInfo/name").and_then(Value::as_str), CLIENT.lock()) {
+                *c = Some(client_name(n));
+            }
+            json!({
             "protocolVersion": req.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or("2024-11-05"),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "wisp", "version": env!("CARGO_PKG_VERSION") }
-        }),
+            })
+        }
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),
         "tools/call" => {
@@ -234,7 +267,7 @@ mod tests {
         let f = d.join("build.zip");
         std::fs::write(&f, b"x").unwrap();
         let rpc = |id: u64, method: &str, params: Value| handle(&d, &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap();
-        assert_eq!(rpc(1, "initialize", json!({}))["result"]["serverInfo"]["name"], "wisp");
+        assert_eq!(rpc(1, "initialize", json!({"clientInfo": {"name": "claude-code"}}))["result"]["serverInfo"]["name"], "wisp");
         assert_eq!(rpc(2, "tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 8);
         let call = |id, name: &str, args: Value| rpc(id, "tools/call", json!({"name": name, "arguments": args}));
         assert!(call(3, "wisp_drop_file", json!({"path": f.to_string_lossy(), "open_transfer": true}))["result"]["isError"].is_null());
@@ -248,9 +281,13 @@ mod tests {
         assert!(handle(&d, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let cmds = drain(&d);
         assert_eq!(cmds.len(), 3);
-        assert!(matches!(cmds[0], Command::DropFile { open: true, .. }));
-        assert!(matches!(cmds[1], Command::Activity { progress: Some(100), .. }));
-        assert!(matches!(cmds[2], Command::Toast { .. }));
+        assert!(matches!(cmds[0].cmd, Command::DropFile { open: true, .. }));
+        assert!(matches!(cmds[1].cmd, Command::Activity { progress: Some(100), .. }));
+        assert!(matches!(cmds[2].cmd, Command::Toast { .. }));
+        assert_eq!(cmds[2].from.as_deref(), Some("Claude Code"));
+        assert_eq!(client_name("codex-mcp-client"), "Codex");
+        // A message from an older Wisp has no sender.
+        assert_eq!(serde_json::from_str::<Message>(r#"{"kind":"toast","title":"a","body":"b"}"#).unwrap().from, None);
         assert!(drain(&d).is_empty());
         let _ = std::fs::remove_dir_all(d);
     }

@@ -300,8 +300,11 @@ impl Store {
     }
 
     pub fn cached(&self, title: &str, artist: &str) -> Option<Vec<Candidate>> {
-        let b = std::fs::read(self.dir.join(format!("{:016x}.json", hash(&key(title, artist))))).ok()?;
-        serde_json::from_slice(&b).ok()
+        let path = self.dir.join(format!("{:016x}.json", hash(&key(title, artist))));
+        let list: Vec<Candidate> = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        // "Nothing found" may only mean that the internet was away.
+        let old = || std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_none_or(|a| a.as_secs() > 6 * 3600);
+        if list.is_empty() && old() { None } else { Some(list) }
     }
 
     pub fn save(&self, title: &str, artist: &str, cands: &[Candidate]) {

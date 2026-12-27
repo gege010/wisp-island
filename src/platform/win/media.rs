@@ -90,6 +90,11 @@ fn app_name(aumid: &str) -> String {
     let base = base.trim_end_matches(".exe");
     // "com.maker.player" is an id, not a name: keep its last part.
     let base = if base.matches('.').count() >= 2 { base.rsplit('.').next().unwrap_or(base) } else { base };
+    // Browsers built on Chromium add a code for the account: "Helium.HDHKEWI5AQCNW".
+    let base = match base.split_once('.') {
+        Some((name, code)) if code.len() >= 10 && code.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) => name,
+        _ => base,
+    };
     let mut c = base.chars();
     c.next().map(|f| f.to_uppercase().chain(c.take(19)).collect()).unwrap_or_default()
 }
@@ -98,7 +103,7 @@ fn app_name(aumid: &str) -> String {
 mod tests {
     #[test]
     fn app_ids_become_names() {
-        for (id, name) in [("Spotify.exe", "Spotify"), ("com.hkamori.liner", "Liner"), ("foobar2000.exe", "Foobar2000"), ("Maker.App_x1!Player", "Player")] {
+        for (id, name) in [("Spotify.exe", "Spotify"), ("com.hkamori.liner", "Liner"), ("Helium.HDHKEWI5AQCNW", "Helium"), ("foobar2000.exe", "Foobar2000"), ("Maker.App_x1!Player", "Player")] {
             assert_eq!(super::app_name(id), name);
         }
     }

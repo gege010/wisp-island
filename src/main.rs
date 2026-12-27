@@ -13,6 +13,7 @@ mod gfx;
 mod icons;
 mod island;
 mod live;
+mod logos;
 mod lyrics;
 mod net;
 mod platform;

@@ -245,6 +245,16 @@ pub fn parse_weather(v: &serde_json::Value) -> Option<Weather> {
 }
 
 /// A short word for a WMO weather code.
+/// "Sunday 27 December", or "Minggu 27 Desember".
+pub fn long_date(weekday: usize, day: u32, month: u32, en: bool) -> String {
+    let (days, months) = if en {
+        (["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"], ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"])
+    } else {
+        (["Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"], ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"])
+    };
+    format!("{} {day} {}", days[weekday.min(6)], months[(month as usize).clamp(1, 12) - 1])
+}
+
 pub fn weather_word(code: u16, en: bool) -> &'static str {
     let (e, i) = match code {
         0 => ("Clear", "Cerah"),

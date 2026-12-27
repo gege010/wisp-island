@@ -102,6 +102,13 @@ fn hint(a: &Action, m: &Island) -> Option<&'static str> {
         Action::TransferRemove(id) if m.transfer.items.iter().any(|i| i.id == *id && i.from_phone && !i.note) => l(en, "Move to Recycle Bin", "Pindahkan ke Recycle Bin"),
         Action::TransferRemove(_) => l(en, "Take off the shelf", "Keluarkan dari rak"),
         Action::WaterSet(n) if *n == m.day.water => l(en, "Take one back", "Kurangi satu"),
+        Action::PulseMask if m.cfg.pulse_masked => l(en, "Show the numbers", "Tampilkan angkanya"),
+        Action::PulseMask => l(en, "Hide the numbers, for example while sharing your screen", "Sembunyikan angka, misalnya saat berbagi layar"),
+        Action::PulseWatch if m.cfg.pulse_watch != Some(m.pulse_source) => l(en, "Keep this quota on the closed island", "Tampilkan kuota ini di island yang tertutup"),
+        Action::VoiceToggle => l(en, "Dictate into the app you were using", "Dikte ke aplikasi yang tadi kamu pakai"),
+        Action::Screenshot => l(en, "Save and copy a picture of the screen", "Simpan dan salin gambar layar"),
+        Action::TransferHotspot if m.transfer.hotspot.is_some() => l(en, "Turn the hotspot off", "Matikan hotspot"),
+        Action::TransferHotspot => l(en, "No Wi-Fi? This PC makes its own", "Tidak ada Wi-Fi? PC ini membuatnya sendiri"),
         Action::Ping => l(en, "Test the connection", "Tes koneksi"),
         _ => return None,
     })
@@ -111,9 +118,15 @@ fn hint(a: &Action, m: &Island) -> Option<&'static str> {
 fn tooltip(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32) {
     let Some(p) = ui.hover.filter(|_| m.scrub.is_none()) else { return };
     let Some((h, a)) = ui.hits.iter().rev().find(|(h, _)| crate::gfx::rect_contains(h.x, h.y, h.w, h.h, p)) else { return };
+    // The rows of the inbox lead to a section too, but they already say what
+    // they are; only the rail on the left needs names.
+    let rail = h.x < x + RAIL;
+    if matches!(a, Action::Tab(_)) && !rail {
+        return;
+    }
     let (h, Some(text)) = (*h, hint(a, m)) else { return };
     let tw = ui.c.measure(text, 11.5, Weight::Semibold) + 20.0;
-    let (tx, ty) = if matches!(a, Action::Tab(_)) {
+    let (tx, ty) = if rail && matches!(a, Action::Tab(_)) {
         (h.x + h.w + 4.0, h.y + h.h / 2.0 - 13.0)
     } else {
         // Above the symbol, or below it near the top edge.
@@ -250,13 +263,29 @@ fn inbox(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let en = m.en();
     let a = |c: Color| with_alpha(c, alpha);
     title(ui, l(en, "Inbox", "Kotak masuk"), x, y, alpha);
+    // What is coming in right now stands above the messages.
+    let live = if m.cfg.downloads { m.downloads.len().min(2) } else { 0 };
+    for (i, d) in m.downloads.iter().take(live).enumerate() {
+        let ry = y + 62.0 + 52.0 * i as f32;
+        ui.c.rect(x - 8.0, ry, w + 10.0, 48.0, 14.0, a(with_alpha(BLUE, if ui.hovered(x - 8.0, ry, w + 10.0, 48.0) { 0.16 } else { 0.10 })));
+        ui.hit(x - 8.0, ry, w + 10.0, 48.0, Action::OpenDownloads);
+        super::render::badge(ui, super::model::ToastKind::Download, x, ry + 6.0, 36.0, alpha);
+        let (name, state) = super::render::download_text(d, en);
+        ui.c.text(&name, x + 48.0, ry + 16.0, w - 64.0, 13.0, Weight::Semibold, a(TEXT), Align::Left);
+        ui.c.text(&state, x + 48.0, ry + 33.0, w - 64.0, 11.5, Weight::Medium, a(BLUE), Align::Left);
+    }
+    let y = y + 52.0 * live as f32;
+    let h = h - 52.0 * live as f32;
+    if m.inbox.is_empty() && live > 0 {
+        return;
+    }
     if m.inbox.is_empty() {
         icons::draw(ui.c, Icon::Bell, x + w / 2.0, y + h / 2.0 - 10.0, 28.0, a(TEXT_3));
         ui.c.text(l(en, "You're all caught up", "Semua sudah terbaca"), x, y + h / 2.0 + 26.0, w, 14.0, Weight::Bold, a(TEXT), Align::Center);
         ui.c.text(l(en, "Files, notes, agent messages and alerts land here.", "File, catatan, pesan agent, dan peringatan muncul di sini."), x, y + h / 2.0 + 48.0, w, 12.0, Weight::Medium, a(TEXT_2), Align::Center);
         return;
     }
-    ui.button(x + w - 140.0, y + 18.0, 86.0, 28.0, l(en, "Clear", "Bersihkan"), Style::Quiet, Action::InboxClear);
+    ui.button(x + w - 140.0, y - 52.0 * live as f32 + 18.0, 86.0, 28.0, l(en, "Clear", "Bersihkan"), Style::Quiet, Action::InboxClear);
     let row = 52.0;
     let rows = ((h - 76.0) / row).floor() as usize;
     let from = m.first_row(m.inbox.len(), rows);
@@ -264,28 +293,25 @@ fn inbox(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let mut long: Option<(f32, &str)> = None;
     for (i, n) in m.inbox.iter().skip(from).take(rows).enumerate() {
         let ry = y + 62.0 + row * i as f32;
-        if let Some(t) = n.go {
+        let act = match n.go {
+            _ if n.file.is_some() => Action::RevealNotice(from + i),
+            Some(t) => Action::Tab(t),
+            None => Action::CopyNotice(from + i),
+        };
+        {
             if ui.hovered(x - 8.0, ry, w + 10.0, 48.0) {
                 ui.c.rect(x - 8.0, ry, w + 10.0, 48.0, 14.0, a(SURFACE));
             }
-            ui.hit(x - 8.0, ry, w + 10.0, 48.0, Action::Tab(t));
+            ui.hit(x - 8.0, ry, w + 10.0, 48.0, act);
         }
-        let (icon, col) = match n.kind {
-            ToastKind::Info => (Icon::Bell, BLUE),
-            ToastKind::File => (Icon::Phone, MINT),
-            ToastKind::Agent => (Icon::Sparkle, LILAC),
-            ToastKind::Warn => (Icon::Bolt, AMBER),
-            ToastKind::Done => (Icon::Check, MINT),
-        };
-        ui.c.rect(x, ry + 6.0, 36.0, 36.0, 12.0, a(with_alpha(col, 0.16)));
-        icons::draw(ui.c, icon, x + 18.0, ry + 24.0, 15.0, a(col));
-        ui.c.text(&n.title, x + 48.0, ry + 16.0, w - 96.0, 13.0, Weight::Semibold, a(TEXT), Align::Left);
+        super::render::badge(ui, n.kind, x, ry + 6.0, 36.0, alpha);
+        ui.c.text(&n.title, x + 48.0, ry + 16.0, w - 104.0, 13.0, Weight::Semibold, a(TEXT), Align::Left);
         ui.c.text(&n.body, x + 48.0, ry + 33.0, w - 60.0, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
         // A message longer than its line is shown whole under the mouse.
         if ui.hovered(x - 8.0, ry, w + 10.0, 48.0) && ui.c.measure(&n.body, 11.5, Weight::Medium) > w - 60.0 {
             long = Some((ry, &n.body));
         }
-        ui.c.text(&ago(n.at, en), x + w - 44.0, ry + 16.0, 44.0, 10.5, Weight::Medium, a(TEXT_3), Align::Right);
+        ui.c.text(&ago(n.at, en), x + w - 52.0, ry + 16.0, 44.0, 10.5, Weight::Medium, a(TEXT_3), Align::Right);
     }
     if let Some((ry, body)) = long {
         let bw = w - 40.0;
@@ -337,7 +363,7 @@ fn transfer(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
     let bw = (rw - 16.0) / 3.0;
     ui.button(rx, qy + 88.0, bw, 30.0, l(en, "Copy link", "Salin"), Style::Quiet, Action::TransferCopyLink);
     ui.button(rx + bw + 8.0, qy + 88.0, bw, 30.0, l(en, "Add file", "Tambah"), Style::Quiet, Action::TransferAddFile);
-    ui.button(rx + (bw + 8.0) * 2.0, qy + 88.0, bw, 30.0, "Hotspot", Style::Quiet, Action::TransferHotspot);
+    ui.button(rx + (bw + 8.0) * 2.0, qy + 88.0, bw, 30.0, if t.hotspot_busy { l(en, "Starting…", "Memulai…") } else { "Hotspot" }, if t.hotspot.is_some() { Style::Accent } else { Style::Quiet }, Action::TransferHotspot);
     // Shelf
     let ly = qy + qs + 16.0;
     let rows = ((y + h - 50.0 - ly) / 34.0).floor().max(0.0) as usize;
@@ -401,7 +427,10 @@ fn agent(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let fresh = snap.fresh(now);
     let age = now.saturating_sub(snap.updated_at);
     let src = m.pulse_source;
-    let status = if m.pulse_syncing[src] {
+    let on = m.cfg.follows(src);
+    let status = if !on {
+        l(en, "Off", "Mati").to_string()
+    } else if m.pulse_syncing[src] {
         l(en, "Reading…", "Membaca…").to_string()
     } else if m.cfg.pulse_masked {
         l(en, "Hidden", "Disembunyikan").to_string()
@@ -414,9 +443,15 @@ fn agent(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     } else {
         format!("{} {}", crate::pulse::span_in(age, en), l(en, "ago", "lalu"))
     };
-    ui.c.text(&status, x + w - 230.0, y + 32.0, 180.0, 11.5, Weight::Semibold, a(if fresh && !m.cfg.pulse_masked { MINT } else { TEXT_3 }), Align::Right);
+    ui.c.text(&status, x + w - 230.0, y + 32.0, 180.0, 11.5, Weight::Semibold, a(if on && fresh && !m.cfg.pulse_masked { MINT } else { TEXT_3 }), Align::Right);
     let seg: Vec<(&str, bool, Action)> = crate::pulse::SOURCES.iter().enumerate().map(|(i, s)| (*s, m.pulse_source == i, Action::PulseSource(i))).collect();
     ui.segmented(x, y + 54.0, w, 32.0, &seg);
+    for (i, kind) in [ToastKind::Codex, ToastKind::Claude].into_iter().enumerate() {
+        let (icon, col) = super::render::look(kind);
+        let sw = (w - 4.0) / 3.0;
+        let tw = ui.c.measure(crate::pulse::SOURCES[i], 12.5, Weight::Semibold);
+        icons::draw(ui.c, icon, x + 2.0 + sw * (i as f32 + 0.5) - tw / 2.0 - 14.0, y + 70.0, 13.0, a(with_alpha(col, if i == src { 1.0 } else { 0.6 })));
+    }
     for (i, s) in m.pulse.iter().enumerate() {
         if !m.cfg.pulse_masked && s.low(now, m.cfg.pulse_alert) {
             let sw = (w - 4.0) / 3.0;
@@ -425,8 +460,10 @@ fn agent(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     }
     let area_y = y + 98.0;
     let area_h = h - 98.0 - 98.0;
-    if m.cfg.pulse_masked || snap.is_empty() {
-        let (head, body) = if m.cfg.pulse_masked {
+    if !on || m.cfg.pulse_masked || snap.is_empty() {
+        let (head, body) = if !on {
+            (l(en, "Turned off", "Dimatikan"), l(en, "Wisp shows no quota, work status or message for this agent.", "Wisp tidak menampilkan kuota, status kerja, atau pesan dari agent ini."))
+        } else if m.cfg.pulse_masked {
             (l(en, "Values hidden", "Angka disembunyikan"), l(en, "Press Show when you're ready.", "Tekan Tampilkan kalau sudah siap."))
         } else {
             match src {
@@ -435,7 +472,7 @@ fn agent(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
                 _ => (l(en, "No quota yet", "Kuota belum terbaca"), l(en, "Press Refresh. Wisp asks the agent on this PC; nothing to set up.", "Tekan Segarkan. Wisp bertanya ke agent di PC ini, tanpa pengaturan apa pun.")),
             }
         };
-        icons::draw(ui.c, Icon::Pulse, x + w / 2.0, area_y + area_h / 2.0 - 22.0, 26.0, a(if m.cfg.pulse_masked { TEXT_3 } else { MINT }));
+        icons::draw(ui.c, Icon::Pulse, x + w / 2.0, area_y + area_h / 2.0 - 22.0, 26.0, a(if m.cfg.pulse_masked || !on { TEXT_3 } else { MINT }));
         ui.c.text(head, x, area_y + area_h / 2.0 + 10.0, w, 14.0, Weight::Bold, a(TEXT), Align::Center);
         ui.c.text(body, x, area_y + area_h / 2.0 + 30.0, w, 11.5, Weight::Medium, a(TEXT_2), Align::Center);
     } else {
@@ -481,8 +518,8 @@ fn agent(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     }
     // What the agent is doing now, or why its quota could not be read.
     let ny = y + h - 78.0;
-    let mine: Vec<&crate::live::Session> = m.agents.iter().filter(|s| s.slot == src).collect();
-    if !m.pulse_note[src].is_empty() {
+    let mine: Vec<&crate::live::Session> = m.agents.iter().filter(|s| on && s.slot == src).collect();
+    if on && !m.pulse_note[src].is_empty() {
         ui.c.text(&m.pulse_note[src], x, ny, w, 11.5, Weight::Medium, a(AMBER), Align::Left);
     } else if let Some(s) = mine.first() {
         let busy = mine.iter().filter(|s| s.busy).count();
@@ -499,10 +536,16 @@ fn agent(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
         ui.c.text(&s.name, x + 22.0 + sw, ny, w - 34.0 - sw - mw, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
         ui.c.text(&more, x + w - mw - 1.0, ny, mw + 1.0, 11.0, Weight::Medium, a(TEXT_3), Align::Right);
     } else {
-        let t = if src == 2 { "" } else { l(en, "No open session", "Tidak ada sesi terbuka") };
+        let t = if src == 2 || !on { "" } else { l(en, "No open session", "Tidak ada sesi terbuka") };
         ui.c.text(t, x, ny, w, 11.5, Weight::Medium, a(TEXT_3), Align::Left);
     }
     let by = y + h - 54.0;
+    if !on {
+        let which = if src == crate::live::CODEX { Setting::CodexAuto } else { Setting::ClaudeAuto };
+        ui.button(x + w - 116.0, by, 116.0, 34.0, l(en, "Turn on", "Nyalakan"), Style::Primary, Action::Toggle(which));
+        ui.button(x, by, 82.0, 34.0, l(en, "Set up", "Atur"), Style::Quiet, Action::AgentSettings);
+        return;
+    }
     ui.button(x, by, 88.0, 34.0, if m.cfg.pulse_masked { l(en, "Show", "Tampilkan") } else { l(en, "Hide", "Sembunyi") }, Style::Quiet, Action::PulseMask);
     let watching = m.cfg.pulse_watch == Some(src);
     ui.button(x + 96.0, by, 96.0, 34.0, if watching { l(en, "Unpin", "Lepas") } else { l(en, "Pin", "Sematkan") }, if watching { Style::Accent } else { Style::Quiet }, Action::PulseWatch);
@@ -536,6 +579,7 @@ fn controls(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
         ("Ping", match (s.ping_running, s.ping_ms) {
             (true, _) => "…".into(),
             (_, Some(ms)) => format!("{ms} ms"),
+            _ if s.ping_failed => l(en, "no answer", "tidak ada balasan").into(),
             _ => l(en, "tap to test", "ketuk untuk tes").into(),
         }),
         (l(en, "Battery", "Baterai"), match s.battery {
@@ -579,7 +623,7 @@ fn controls(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
     let qy = y + h - 76.0;
     let tiles: [(Icon, &str, Action, bool); 5] = [
         (if m.mic_muted == Some(true) { Icon::MicOff } else { Icon::Mic }, l(en, "Mic", "Mik"), Action::MicToggle, m.mic_muted == Some(true)),
-        (Icon::Sparkle, l(en, "Voice", "Suara"), Action::VoiceToggle, false),
+        (Icon::Lyrics, l(en, "Dictate", "Dikte"), Action::VoiceToggle, false),
         (Icon::Screen, l(en, "Capture", "Tangkap"), Action::Screenshot, false),
         (Icon::Lock, l(en, "Lock", "Kunci"), Action::Lock, false),
         (Icon::Moon, l(en, "Sleep", "Tidur"), Action::Sleep, false),
@@ -606,6 +650,7 @@ fn settings(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
         ("ID", !c.en(), Action::Language(false)),
         ("EN", c.en(), Action::Language(true)),
     ]);
+    let voice = format!("{} ({})", l(en, "Voice typing", "Ketik suara"), c.voice_shortcut());
     let rows: [(&str, bool, Setting); 11] = [
         (l(en, "Synced lyrics", "Lirik sinkron"), c.lyrics, Setting::Lyrics),
         (l(en, "Translate lyrics", "Terjemahkan lirik"), c.translate, Setting::Translate),
@@ -616,7 +661,7 @@ fn settings(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
         (l(en, "Slim when a window is maximized", "Ramping saat jendela penuh"), c.compact_when_maximized, Setting::Compact),
         (l(en, "Hide in fullscreen", "Sembunyi di layar penuh"), c.hide_in_fullscreen, Setting::HideFullscreen),
         (l(en, "Banners", "Banner notifikasi"), c.notifications, Setting::Notifications),
-        (l(en, "Voice typing (Alt+Shift+Space)", "Ketik suara (Alt+Shift+Space)"), c.voice, Setting::Voice),
+        (&voice, c.voice, Setting::Voice),
         (l(en, "Start with Windows", "Mulai bersama Windows"), c.autostart, Setting::Autostart),
     ];
     let top = y + 58.0;

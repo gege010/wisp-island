@@ -37,6 +37,10 @@ pub struct Settings {
     pub voice: bool,
     pub voice_model: String,
     pub voice_language: String,
+    /// Keys held with Space for voice typing: "alt-shift", "ctrl-alt" or "ctrl-shift".
+    pub voice_keys: String,
+    /// Voice typing ends by itself after a pause.
+    pub voice_auto_stop: bool,
     pub transfer: bool,
     pub pulse_watch: Option<usize>,
     pub pulse_masked: bool,
@@ -51,9 +55,9 @@ pub struct Settings {
     pub eye_minutes: u32,
     pub water_goal: u8,
     pub sys_pill: bool,
-    /// Read Codex's quota from the codex.exe found on this PC, every 15 minutes.
+    /// Follow Codex: its quota, its work and its "done" message.
     pub codex_auto: bool,
-    /// Read Claude Code's quota with its own /usage command.
+    /// Follow Claude Code in the same way.
     pub claude_auto: bool,
     /// Tell when an agent finishes its work.
     pub agent_done: bool,
@@ -87,6 +91,8 @@ impl Default for Settings {
             voice: false,
             voice_model: "base".into(),
             voice_language: "auto".into(),
+            voice_keys: "alt-shift".into(),
+            voice_auto_stop: true,
             transfer: false,
             pulse_watch: None,
             pulse_masked: false,
@@ -113,6 +119,24 @@ impl Default for Settings {
 impl Settings {
     pub fn en(&self) -> bool {
         self.language == "en"
+    }
+
+    /// Whether Wisp shows this Agent Pulse source at all.
+    pub fn follows(&self, slot: usize) -> bool {
+        match slot {
+            0 => self.codex_auto,
+            1 => self.claude_auto,
+            _ => true,
+        }
+    }
+
+    /// The voice typing shortcut as people write it.
+    pub fn voice_shortcut(&self) -> &'static str {
+        match self.voice_keys.as_str() {
+            "ctrl-alt" => "Ctrl+Alt+Space",
+            "ctrl-shift" => "Ctrl+Shift+Space",
+            _ => "Alt+Shift+Space",
+        }
     }
 
     /// Keeps values inside the ranges the UI offers.
@@ -144,6 +168,12 @@ impl Settings {
         }
         if !matches!(self.voice_model.as_str(), "base" | "small") {
             self.voice_model = "base".into();
+        }
+        if !matches!(self.voice_language.as_str(), "auto" | "id" | "en") {
+            self.voice_language = "auto".into();
+        }
+        if !matches!(self.voice_keys.as_str(), "alt-shift" | "ctrl-alt" | "ctrl-shift") {
+            self.voice_keys = "alt-shift".into();
         }
         if self.monitor != "primary" && self.monitor != "cursor" && self.monitor.parse::<u8>().is_err() {
             self.monitor = "primary".into();

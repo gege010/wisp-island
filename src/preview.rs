@@ -54,7 +54,25 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.tick(1000.0);
     m.clock = "13:40".into();
     m.date = "Sun 27".into();
-    shot(&mut m, &mut text, dir, "01-idle.png")?;
+    m.date_long = "Sunday 27 December".into();
+    m.day.city = "Jakarta".into();
+    m.day.sun = crate::day::Sun::Day { rise: 336, set: 1087 };
+    // The same island through one day, with different weather.
+    for (i, (min, code)) in [(345, 0), (560, 1), (820, 2), (930, 61), (1075, 0), (1330, 0), (120, 3)].into_iter().enumerate() {
+        m.day.now_min = min;
+        m.clock = crate::day::hhmm(min);
+        m.day.weather = Some(crate::day::Weather { temp: 31.0, rain_mm: 0.0, code });
+        m.cfg.clock_date = i % 2 == 0;
+        m.unread = if i == 2 { 3 } else { 0 };
+        shot(&mut m, &mut text, dir, &format!("01-idle-{i}.png"))?;
+        (m.hover, m.hover_at) = (Some((60.0, 20.0)), m.now - 1.0);
+        shot(&mut m, &mut text, dir, &format!("01-idle-{i}-hover.png"))?;
+        (m.hover, m.hover_at) = (None, 0.0);
+    }
+    m.unread = 0;
+    m.clock = "13:40".into();
+    m.day.now_min = 820;
+    m.day.weather = Some(crate::day::Weather { temp: 31.0, rain_mm: 0.0, code: 1 });
     m.cfg.clock_date = true;
     m.privacy = (true, false);
     shot(&mut m, &mut text, dir, "02-idle-date-mic.png")?;
@@ -104,12 +122,23 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.activity = Some(Activity { title: "Building release".into(), detail: Some("cargo build · 214 crates".into()), progress: Some(62) });
     shot(&mut m, &mut text, dir, "09-activity.png")?;
     m.activity = None;
-    m.downloads = vec![Download { name: "dataset-v2.zip".into(), bytes: 84_000_000, speed: 12_400_000.0 }];
+    m.downloads = vec![Download { name: "dataset-v2.zip".into(), bytes: 84_000_000, speed: 12_400_000.0, paused: false }, Download { name: String::new(), bytes: 2_000_000, speed: 0.0, paused: true }];
     shot(&mut m, &mut text, dir, "10-download.png")?;
     m.downloads.clear();
     m.push_toast(ToastKind::File, "Photo from phone", "IMG_2041.jpg · 3.2 MB saved to Downloads");
     shot(&mut m, &mut text, dir, "11-toast.png")?;
     m.toast = None;
+    m.push_toast_to(ToastKind::Claude, "Claude Code is done", "Release checklist · 4m", Some(Tab::Agent));
+    shot(&mut m, &mut text, dir, "11b-toast-claude.png")?;
+    m.toast = None;
+    m.push_toast_to(ToastKind::Codex, "Codex is done", "api-server · 2m", Some(Tab::Agent));
+    shot(&mut m, &mut text, dir, "11c-toast-codex.png")?;
+    m.toast = None;
+    m.answer(ToastKind::Warn, "Voice typing", "I heard no speech. Press again and talk after the red dot appears.");
+    shot(&mut m, &mut text, dir, "11d-toast-long.png")?;
+    m.toast = None;
+    m.voice = Voice::Transcribing;
+    shot(&mut m, &mut text, dir, "12b-voice-writing.png")?;
     m.voice = Voice::Listening { level: 0.6, since: m.now };
     shot(&mut m, &mut text, dir, "12-voice.png")?;
     m.voice = Voice::Idle;
@@ -148,14 +177,22 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     let live = |slot, id: &str, name: &str, busy| crate::live::Session { slot, id: id.into(), name: name.into(), busy, since: t };
     m.agents = vec![live(1, "a", "Release checklist", true), live(1, "b", "docs", false), live(0, "c", "api-server", true)];
     shot(&mut m, &mut text, dir, "21-agent-pulse.png")?;
+    m.cfg.claude_auto = false;
+    shot(&mut m, &mut text, dir, "21b-agent-off.png")?;
+    m.cfg.claude_auto = true;
     m.tab = Tab::Inbox;
     m.inbox = vec![
-        Notice { at: t - 40, kind: ToastKind::File, title: "Photo from phone".into(), body: "IMG_2041.jpg saved to Downloads".into(), go: Some(Tab::Transfer) },
-        Notice { at: t - 600, kind: ToastKind::Agent, title: "Claude Code".into(), body: "Tests passed on branch release".into(), go: None },
-        Notice { at: t - 4000, kind: ToastKind::Warn, title: "Codex quota low".into(), body: "7d window has 13% left".into(), go: Some(Tab::Agent) },
-        Notice { at: t - 9000, kind: ToastKind::Done, title: "Focus done".into(), body: "Time for a short break".into(), go: Some(Tab::Focus) },
+        Notice { at: t - 40, kind: ToastKind::File, title: "Photo from phone".into(), body: "IMG_2041.jpg saved to Downloads".into(), go: Some(Tab::Transfer), file: None },
+        Notice { at: t - 600, kind: ToastKind::Claude, title: "Claude Code is done".into(), body: "Release checklist · 4m".into(), go: Some(Tab::Agent), file: None },
+        Notice { at: t - 4000, kind: ToastKind::Codex, title: "Codex quota low".into(), body: "7d window has 13% left".into(), go: Some(Tab::Agent), file: None },
+        Notice { at: t - 9000, kind: ToastKind::Done, title: "Focus done".into(), body: "Time for a short break".into(), go: Some(Tab::Focus), file: None },
     ];
+    pointed(&mut m, &mut text, |a| *a == Action::Tab(Tab::Agent));
+    let (_, f) = render::render(&m, &mut text, 1.0);
+    let row = f.hits.iter().rfind(|(_, a)| *a == Action::Tab(Tab::Agent)).map(|(h, _)| (h.x + h.w * 0.6, h.y + h.h / 2.0));
+    m.hover = row;
     shot(&mut m, &mut text, dir, "22-inbox.png")?;
+    m.hover = None;
     m.tab = Tab::Transfer;
     shot(&mut m, &mut text, dir, "23-transfer-off.png")?;
     m.transfer.running = true;
@@ -175,7 +212,7 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.focus.rounds = 2;
     shot(&mut m, &mut text, dir, "25-focus.png")?;
     m.tab = Tab::Controls;
-    m.stats = Stats { cpu: 23.0, ram_pct: 61.0, ram_used_gb: 9.8, ram_total_gb: 16.0, own_mb: 4.1, ping_ms: Some(18), ping_running: false, battery: Some((82, true)), uptime_h: 5.0 };
+    m.stats = Stats { cpu: 23.0, ram_pct: 61.0, ram_used_gb: 9.8, ram_total_gb: 16.0, own_mb: 4.1, ping_ms: Some(18), ping_running: false, ping_failed: false, battery: Some((82, true)), uptime_h: 5.0 };
     m.outputs = vec![
         AudioOut { id: "a".into(), name: "Speakers".into(), kind: Some(DeviceKind::Speaker), default: false },
         AudioOut { id: "b".into(), name: "Buds Pro".into(), kind: Some(DeviceKind::Bluetooth), default: true },

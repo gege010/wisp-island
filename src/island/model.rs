@@ -34,6 +34,10 @@ pub struct Media {
 
 /// How long a paused song stays in the closed island, in seconds.
 pub const PAUSED_FOR: f64 = 30.0;
+/// How long the mouse rests before the idle island shows more.
+const GLANCE_AFTER: f64 = 0.28;
+/// An activity without news for this long is over.
+const ACTIVITY_FOR: f64 = 20.0 * 60.0;
 
 impl Media {
     pub fn position_now(&self, now: f64) -> f64 {
@@ -106,8 +110,25 @@ pub enum ToastKind {
     Info,
     File,
     Agent,
+    Claude,
+    Codex,
+    Gemini,
+    Cursor,
+    Voice,
+    Download,
     Warn,
     Done,
+}
+
+impl ToastKind {
+    /// The kind that shows the logo of the agent with this name.
+    pub fn of(name: &str) -> Self {
+        let n = name.to_lowercase();
+        [("claude", Self::Claude), ("codex", Self::Codex), ("gemini", Self::Gemini), ("cursor", Self::Cursor)]
+            .into_iter()
+            .find(|(k, _)| n.contains(k))
+            .map_or(Self::Agent, |(_, kind)| kind)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +139,20 @@ pub struct Toast {
     pub until: f64,
     /// The section a click leads to.
     pub go: Option<Tab>,
+    /// The file a click shows in its folder.
+    pub file: Option<std::path::PathBuf>,
+}
+
+impl Toast {
+    /// The text needs a second line.
+    pub fn long(&self) -> bool {
+        self.body.chars().count() > 46
+    }
+
+    /// Long enough to read.
+    fn shown_for(&self) -> f64 {
+        if self.long() { 6.0 } else { 3.6 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,6 +160,8 @@ pub struct Download {
     pub name: String,
     pub bytes: u64,
     pub speed: f64,
+    /// Nothing came in for a few seconds.
+    pub paused: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +172,8 @@ pub struct Notice {
     pub body: String,
     /// The section a click leads to.
     pub go: Option<Tab>,
+    /// The file a click shows in its folder.
+    pub file: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -173,6 +212,8 @@ pub struct Stats {
     pub own_mb: f32,
     pub ping_ms: Option<u32>,
     pub ping_running: bool,
+    /// The last ping got no answer.
+    pub ping_failed: bool,
     pub battery: Option<(u8, bool)>,
     pub uptime_h: f32,
 }
@@ -184,7 +225,10 @@ pub enum Voice {
     Preparing(u8),
     Listening { level: f32, since: f64 },
     Transcribing,
-    Done(String),
+    /// The model was downloaded and voice typing can be used.
+    Ready,
+    /// `typed` is false when no window could take the text.
+    Done { text: String, typed: bool },
     Failed(String),
 }
 
@@ -214,6 +258,8 @@ pub struct TransferView {
     pub qr: Vec<Vec<bool>>,
     pub hotspot: Option<(String, String)>,
     pub items: Vec<ShelfItem>,
+    /// The hotspot is starting.
+    pub hotspot_busy: bool,
     pub phones: u32,
 }
 
@@ -242,6 +288,7 @@ pub enum Setting {
     Hud,
     PrivacyDots,
     Voice,
+    VoiceStop,
     Monitor,
     Weather,
     SysPill,
@@ -295,6 +342,13 @@ pub enum Action {
     Lock,
     Sleep,
     VoiceToggle,
+    VoiceCancel,
+    /// Copies the text of a message in the inbox.
+    CopyNotice(usize),
+    /// Shows the file of an inbox message in its folder.
+    RevealNotice(usize),
+    /// Shows the Downloads folder.
+    OpenDownloads,
     OpenSettings,
     AgentSettings,
     OpenFolder,
@@ -327,6 +381,8 @@ pub enum Effect {
     OpenShelfItem(String),
     RemoveShelfItem(String),
     CopyText(String),
+    Reveal(std::path::PathBuf),
+    OpenDownloads,
     PickFileForShelf,
     Hotspot,
     SetAudioOut(String),
@@ -336,6 +392,9 @@ pub enum Effect {
     Lock,
     Sleep,
     Voice,
+    VoiceCancel,
+    /// An agent was turned on or off in Agent Pulse.
+    Follow(usize),
     OpenSettings,
     AgentSettings,
     About,
@@ -387,11 +446,17 @@ pub struct Island {
     /// When the animations last moved.
     stepped: f64,
     pub clock: String,
+    /// The date in words, for the glance.
+    pub date_long: String,
+    /// When the mouse came to rest on the island; 0 without a mouse.
+    pub hover_at: f64,
     pub date: String,
     pub media: Media,
     pub lyrics: Lyrics,
     pub hud: Option<(Hud, f64)>,
     pub activity: Option<Activity>,
+    /// When the activity was last updated.
+    pub activity_at: f64,
     pub activity_done: Option<(String, f64)>,
     pub toast: Option<Toast>,
     pub toasts: VecDeque<Toast>,
@@ -455,12 +520,15 @@ impl Island {
             now: 0.0,
             stepped: 0.0,
             clock: "--:--".into(),
+            date_long: String::new(),
+            hover_at: 0.0,
             date: String::new(),
             media: Media::default(),
             lyrics: Lyrics::default(),
             hud: None,
             activity: None,
             activity_done: None,
+            activity_at: 0.0,
             toast: None,
             toasts: VecDeque::new(),
             downloads: Vec::new(),
@@ -515,6 +583,12 @@ impl Island {
 
     pub fn en(&self) -> bool {
         self.cfg.en()
+    }
+
+    /// The idle island opens a little while the mouse rests on it. A mouse
+    /// only passing by on its way to a window does not count.
+    pub fn glance(&self) -> bool {
+        !self.expanded && self.hover.is_some() && self.hover_at > 0.0 && self.now - self.hover_at >= GLANCE_AFTER && self.compact() == Compact::Idle
     }
 
     /// The single thing the compact island shows right now.
@@ -587,7 +661,14 @@ impl Island {
             return (EXPANDED_W, h, 34.0);
         }
         let (w, h) = match self.compact() {
-            Compact::Idle => (if self.cfg.clock_date { 176.0 } else { 124.0 } + if self.cfg.sys_pill { 112.0 } else { 0.0 }, 34.0),
+            Compact::Idle if self.glance() => (372.0, 72.0),
+            Compact::Idle => {
+                let mut w = 122.0;
+                for (on, more) in [(self.cfg.clock_date, 48.0), (self.cfg.sys_pill, 124.0), (self.unread > 0, 24.0), (self.cfg.privacy_dots && self.privacy.0, 12.0), (self.cfg.privacy_dots && self.privacy.1, 12.0)] {
+                    w += if on { more } else { 0.0 };
+                }
+                (w, 36.0)
+            }
             Compact::Peek => (if self.media.playing { 86.0 } else { 64.0 }, 12.0),
             Compact::Media => {
                 if self.sung_line().is_some() {
@@ -597,11 +678,12 @@ impl Island {
                 }
             }
             Compact::Hud => (284.0, 38.0),
-            Compact::Activity | Compact::Download => (320.0, 38.0),
+            Compact::Activity => (320.0, 38.0),
+            Compact::Download => (372.0, 46.0),
             Compact::Focus => (220.0, 36.0),
             Compact::Watch => (196.0, 34.0),
-            Compact::Toast => (392.0, 78.0),
-            Compact::Voice => (300.0, 40.0),
+            Compact::Toast => (392.0, if self.toast.as_ref().is_some_and(|t| t.long()) { 94.0 } else { 78.0 }),
+            Compact::Voice => (if matches!(self.voice, Voice::Listening { .. }) { 372.0 } else { 300.0 }, 46.0),
             Compact::Tour => (440.0, 168.0),
         };
         (w, h, if h > 60.0 { 28.0 } else { h / 2.0 })
@@ -614,13 +696,22 @@ impl Island {
         let dt = if gap > 0.12 { 1.0 / 120.0 } else { gap.clamp(0.0, 0.05) as f32 };
         self.stepped = now;
         self.now = now;
+        // An agent that was closed never says its work ended.
+        if self.activity.is_some() && now - self.activity_at > ACTIVITY_FOR {
+            self.activity = None;
+        }
         if let Some(t) = &self.toast {
             if t.until <= now {
                 self.toast = self.toasts.pop_front().map(|mut t| {
-                    t.until = now + 3.6;
+                    t.until = now + t.shown_for();
                     t
                 });
             }
+        }
+        if self.hover.is_none() {
+            self.hover_at = 0.0;
+        } else if self.hover_at == 0.0 {
+            self.hover_at = now;
         }
         if self.hud.as_ref().is_some_and(|(_, u)| *u <= now) {
             self.hud = None;
@@ -699,6 +790,9 @@ impl Island {
         if let Some((_, u)) = &self.sure {
             next = next.min(u - self.now);
         }
+        if visible && self.hover_at > 0.0 && self.now - self.hover_at < GLANCE_AFTER && self.compact() == Compact::Idle {
+            next = next.min(self.hover_at + GLANCE_AFTER - self.now);
+        }
         if self.focus.running {
             next = next.min(if visible { 1.0 } else { self.focus.ends_at - self.now });
         }
@@ -726,15 +820,49 @@ impl Island {
 
     /// A message that leads to a section when it is clicked.
     pub fn push_toast_to(&mut self, kind: ToastKind, title: &str, body: &str, go: Option<Tab>) {
-        self.inbox.insert(0, Notice { at: crate::pulse::now(), kind, title: title.into(), body: body.into(), go });
-        self.inbox.truncate(60);
+        self.keep(kind, title, body);
+        self.inbox[0].go = go;
         if !self.expanded || self.tab != Tab::Inbox {
             self.unread += 1;
         }
-        if !self.cfg.notifications {
+        if self.cfg.notifications {
+            self.banner(kind, title, body, go);
+        }
+    }
+
+    /// A browser download arrived; a click shows the file.
+    pub fn downloaded(&mut self, path: std::path::PathBuf, size: u64) {
+        if !self.cfg.downloads {
             return;
         }
-        let t = Toast { kind, title: title.into(), body: body.into(), until: self.now + 3.6, go };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let title = l(self.en(), "Download finished", "Unduhan selesai");
+        self.push_toast_to(ToastKind::Download, title, &format!("{name} · {}", crate::island::render::format_size(size)), None);
+        self.inbox[0].file = Some(path.clone());
+        if self.cfg.notifications {
+            let t = self.toasts.back_mut().or(self.toast.as_mut());
+            if let Some(t) = t.filter(|t| t.kind == ToastKind::Download && t.body.starts_with(&name)) {
+                t.file = Some(path);
+            }
+        }
+    }
+
+    /// The outcome of something the person just did. It shows even when
+    /// banners are off, or the button would seem to do nothing. The inbox
+    /// stays free of it.
+    pub fn answer(&mut self, kind: ToastKind, title: &str, body: &str) {
+        self.banner(kind, title, body, None);
+    }
+
+    /// Keeps a message in the inbox without a banner or an unread dot.
+    pub fn keep(&mut self, kind: ToastKind, title: &str, body: &str) {
+        self.inbox.insert(0, Notice { at: crate::pulse::now(), kind, title: title.into(), body: body.into(), go: None, file: None });
+        self.inbox.truncate(60);
+    }
+
+    fn banner(&mut self, kind: ToastKind, title: &str, body: &str, go: Option<Tab>) {
+        let mut t = Toast { kind, title: title.into(), body: body.into(), until: 0.0, go, file: None };
+        t.until = self.now + t.shown_for();
         if self.toast.as_ref().is_some_and(|t| t.until > self.now) {
             if self.toasts.len() < 5 {
                 self.toasts.push_back(t);
@@ -784,7 +912,7 @@ impl Island {
     /// Rows of the open list and how many fit, for the mouse wheel.
     pub fn list_len(&self) -> (usize, usize) {
         match self.tab {
-            Tab::Inbox => (self.inbox.len(), 4),
+            Tab::Inbox => (self.inbox.len(), 4 - if self.cfg.downloads { self.downloads.len().min(2) } else { 0 }),
             Tab::Transfer if self.transfer.running => (self.transfer.items.len(), 3),
             Tab::Today => (self.day.todos.len(), 3),
             _ => (0, 0),
@@ -808,7 +936,16 @@ impl Island {
             Action::Expand => {
                 if self.compact() == Compact::Toast {
                     // A click on a message opens what it is about.
-                    self.tab = self.toast.take().and_then(|t| t.go).unwrap_or(Tab::Inbox);
+                    let t = self.toast.take();
+                    if let Some(f) = t.as_ref().and_then(|t| t.file.clone()) {
+                        self.unread = self.unread.saturating_sub(1);
+                        fx.push(Effect::Reveal(f));
+                        return fx;
+                    }
+                    self.tab = t.and_then(|t| t.go).unwrap_or(Tab::Inbox);
+                    self.scroll = 0;
+                } else if self.compact() == Compact::Download {
+                    self.tab = Tab::Inbox;
                     self.scroll = 0;
                 }
                 self.expanded = true;
@@ -923,8 +1060,15 @@ impl Island {
                     Setting::Voice => c.voice = !c.voice,
                     Setting::Weather => c.weather = !c.weather,
                     Setting::SysPill => c.sys_pill = !c.sys_pill,
-                    Setting::CodexAuto => c.codex_auto = !c.codex_auto,
-                    Setting::ClaudeAuto => c.claude_auto = !c.claude_auto,
+                    Setting::CodexAuto => {
+                        c.codex_auto = !c.codex_auto;
+                        fx.push(Effect::Follow(crate::live::CODEX));
+                    }
+                    Setting::ClaudeAuto => {
+                        c.claude_auto = !c.claude_auto;
+                        fx.push(Effect::Follow(crate::live::CLAUDE));
+                    }
+                    Setting::VoiceStop => c.voice_auto_stop = !c.voice_auto_stop,
                     Setting::AgentDone => c.agent_done = !c.agent_done,
                     Setting::OnlineCovers => c.online_covers = !c.online_covers,
                     Setting::Clock24 => c.clock_24h = !c.clock_24h,
@@ -964,11 +1108,23 @@ impl Island {
             Action::TransferCopyLink => {
                 if !self.transfer.url.is_empty() {
                     fx.push(Effect::CopyText(self.transfer.url.clone()));
-                    self.push_toast(ToastKind::Info, l(en, "Link copied", "Tautan disalin"), &self.transfer.url.clone());
+                    self.answer(ToastKind::Info, l(en, "Link copied", "Tautan disalin"), &self.transfer.url.clone());
                 }
             }
             Action::TransferAddFile => fx.push(Effect::PickFileForShelf),
             Action::TransferHotspot => fx.push(Effect::Hotspot),
+            Action::RevealNotice(i) => {
+                if let Some(f) = self.inbox.get(i).and_then(|n| n.file.clone()) {
+                    fx.push(Effect::Reveal(f));
+                }
+            }
+            Action::OpenDownloads => fx.push(Effect::OpenDownloads),
+            Action::CopyNotice(i) => {
+                if let Some(text) = self.inbox.get(i).map(|n| n.body.clone()) {
+                    self.answer(ToastKind::Done, l(en, "Copied", "Disalin"), &text);
+                    fx.push(Effect::CopyText(text));
+                }
+            }
             Action::InboxClear => {
                 self.inbox.clear();
                 self.unread = 0;
@@ -989,6 +1145,7 @@ impl Island {
             }
             Action::About => fx.push(Effect::About),
             Action::VoiceToggle => fx.push(Effect::Voice),
+            Action::VoiceCancel => fx.push(Effect::VoiceCancel),
             Action::OpenSettings => fx.push(Effect::OpenSettings),
             Action::AgentSettings => fx.push(Effect::AgentSettings),
             Action::OpenFolder => fx.push(Effect::OpenDataFolder),
@@ -1040,24 +1197,28 @@ impl Island {
         fx
     }
 
-    pub fn apply_agent(&mut self, cmd: crate::agent::Command) {
+    pub fn apply_agent(&mut self, msg: crate::agent::Message) {
         use crate::agent::Command as C;
         let en = self.en();
-        match cmd {
+        let from = msg.from;
+        let kind = ToastKind::of(from.as_deref().unwrap_or(""));
+        match msg.cmd {
             C::Activity { title, detail, progress } => {
                 self.activity = Some(Activity { title, detail, progress });
+                self.activity_at = self.now;
                 self.activity_done = None;
             }
             C::ClearActivity { message } => {
                 let title = self.activity.take().map(|a| a.title).unwrap_or_default();
                 let msg = message.unwrap_or_else(|| format!("{} {}", title, l(en, "finished", "selesai")).trim().to_string());
                 self.activity_done = Some((msg.clone(), self.now + 3.0));
-                self.inbox.insert(0, Notice { at: crate::pulse::now(), kind: ToastKind::Agent, title: "Agent".into(), body: msg, go: None });
+                self.keep(kind, from.as_deref().unwrap_or("Agent"), &msg);
             }
-            C::Toast { title, body } => self.push_toast(ToastKind::Agent, &title, &body),
+            // Scripts have no name, but their title may say who is speaking.
+            C::Toast { title, body } => self.push_toast(if from.is_some() { kind } else { ToastKind::of(&title) }, &title, &body),
             C::Note { text, title } => {
                 let t = title.unwrap_or_else(|| l(en, "New note", "Catatan baru").into());
-                self.push_toast(ToastKind::Agent, &t, &text);
+                self.push_toast_to(kind, &t, &text, Some(Tab::Transfer));
             }
             C::DropFile { .. } | C::Todo { .. } => {}
         }
@@ -1101,7 +1262,7 @@ mod tests {
         assert_eq!(i.compact(), Compact::Hud);
         i.tick(103.0);
         assert_eq!(i.compact(), Compact::Media, "HUD expires");
-        i.apply_agent(crate::agent::Command::Activity { title: "Build".into(), detail: None, progress: Some(10) });
+        i.apply_agent(crate::agent::Message { from: None, cmd: crate::agent::Command::Activity { title: "Build".into(), detail: None, progress: Some(10) } });
         assert_eq!(i.compact(), Compact::Activity);
         i.push_toast(ToastKind::Info, "Hi", "there");
         assert_eq!(i.compact(), Compact::Toast);
@@ -1166,7 +1327,7 @@ mod tests {
     fn lists_scroll_only_as_far_as_they_go() {
         let mut i = island();
         i.tab = Tab::Inbox;
-        i.inbox = (0..6).map(|_| Notice { at: 0, kind: ToastKind::Info, title: String::new(), body: String::new(), go: None }).collect();
+        i.inbox = (0..6).map(|_| Notice { at: 0, kind: ToastKind::Info, title: String::new(), body: String::new(), go: None, file: None }).collect();
         (0..9).for_each(|_| i.wheel(false));
         assert_eq!(i.scroll, 2);
         i.inbox.truncate(4);

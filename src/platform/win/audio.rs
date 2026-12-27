@@ -143,22 +143,37 @@ impl Audio {
         }
     }
 
+    /// The microphones Windows hands out: the default one, and the one for
+    /// calls, which can be another device.
+    fn mics(&self) -> Vec<IMMDevice> {
+        let Some(en) = self.enumerator.as_ref() else { return Vec::new() };
+        [eConsole, eCommunications].into_iter().filter_map(|role| unsafe { en.GetDefaultAudioEndpoint(eCapture, role).ok() }).collect()
+    }
+
+    /// The full name of the default microphone, or nothing without one.
+    pub fn mic_name(&self) -> String {
+        let Some(dev) = self.mics().into_iter().next() else { return String::new() };
+        full_name(&dev)
+    }
+
     pub fn mic_muted(&self) -> Option<bool> {
         unsafe {
-            let dev = self.enumerator.as_ref()?.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()?;
-            let ep = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
+            let ep = self.mics().first()?.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
             Some(ep.GetMute().ok()?.as_bool())
         }
     }
 
+    /// Mutes or opens every microphone in use, so no call keeps listening.
     pub fn toggle_mic(&self) -> Option<bool> {
-        unsafe {
-            let dev = self.enumerator.as_ref()?.GetDefaultAudioEndpoint(eCapture, eCommunications).ok()?;
-            let ep = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
-            let now = !ep.GetMute().ok()?.as_bool();
-            ep.SetMute(BOOL::from(now), std::ptr::null()).ok()?;
-            Some(now)
+        let now = !self.mic_muted()?;
+        for dev in self.mics() {
+            unsafe {
+                if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    ep.SetMute(BOOL::from(now), std::ptr::null()).ok()?;
+                }
+            }
         }
+        Some(now)
     }
 }
 
@@ -179,6 +194,16 @@ unsafe fn take_pwstr(p: windows::core::PWSTR) -> String {
     let s = unsafe { p.to_string().unwrap_or_default() };
     unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
     s
+}
+
+fn full_name(dev: &IMMDevice) -> String {
+    unsafe {
+        dev.OpenPropertyStore(STGM_READ)
+            .and_then(|s| s.GetValue(&PKEY_Device_FriendlyName))
+            .and_then(|v| PropVariantToStringAlloc(&v))
+            .map(|p| take_pwstr(p))
+            .unwrap_or_default()
+    }
 }
 
 fn describe(dev: &IMMDevice) -> (String, DeviceKind) {
