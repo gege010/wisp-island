@@ -51,6 +51,10 @@ impl SelfTest {
             "frames {:<18} n={:<4} render avg {:.2} p95 {:.2} worst {:.2} ms | present avg {:.2} worst {:.2} ms | gap avg {:.2} p95 {:.2} worst {:.2} ms",
             self.label, self.frames.len(), r.0, r.1, r.2, p.0, p.2, g.0, g.1, g.2
         );
+        let fb = super::PACE_FALLBACKS.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if fb > 0 {
+            eprintln!("       {fb} frames paced by the timer because DwmFlush did not wait");
+        }
         self.label.clear();
         self.frames.clear();
     }

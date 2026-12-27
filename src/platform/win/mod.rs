@@ -353,9 +353,55 @@ fn register_class(name: &str, proc_: WNDPROC, dblclk: bool) {
     }
 }
 
+/// Fallbacks taken because DwmFlush did not wait for the display.
+pub(crate) static PACE_FALLBACKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Keeps shape changes in step with the display. DwmFlush waits for the
+/// next refresh (60 to 240 Hz). When it fails or returns at once (no
+/// composition, remote sessions), a high resolution timer holds the frame
+/// to 60 a second, because a plain sleep rounds up to 16 or 31 ms.
+struct Pacer {
+    timer: HANDLE,
+}
+
+impl Pacer {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Threading::{CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS};
+        let timer = unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) };
+        Pacer { timer }
+    }
+
+    fn wait(&mut self, start: f64) {
+        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+        let t0 = clock();
+        let ok = unsafe { DwmFlush() } >= 0;
+        if ok && clock() - t0 > 0.002 {
+            return;
+        }
+        PACE_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let left = start + 1.0 / 60.0 - clock();
+        if left <= 0.0005 {
+            return;
+        }
+        if self.timer.is_null() {
+            std::thread::sleep(std::time::Duration::from_secs_f64(left));
+            return;
+        }
+        let due: i64 = -((left * 1e7) as i64);
+        unsafe {
+            if SetWaitableTimer(self.timer, &due, 0, None, std::ptr::null(), 0) != 0 {
+                WaitForSingleObject(self.timer, 50);
+            } else {
+                std::thread::sleep(std::time::Duration::from_secs_f64(left));
+            }
+        }
+    }
+}
+
 fn message_loop() {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
+        let mut pacer = Pacer::new();
         loop {
             let (anim, morph, dirty) = with_app(|a| (a.visible && a.island.animating(), a.island.morphing(), a.dirty)).unwrap_or((false, false, false));
             if anim || dirty {
@@ -367,15 +413,13 @@ fn message_loop() {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                let start = clock();
                 with_app(|a| {
                     a.dirty = false;
                     a.frame();
                 });
                 if anim && morph {
-                    // Shape changes follow the display's refresh (60 to 240 Hz).
-                    if DwmFlush() < 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(8));
-                    }
+                    pacer.wait(start);
                 } else if anim {
                     // Ambient motion (music dots, voice level) needs about 30
                     // frames a second; wake early for any input.
