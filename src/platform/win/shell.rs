@@ -150,7 +150,7 @@ impl Instance {
     /// Returns None when another Wisp already runs in this session.
     pub fn claim() -> Option<Self> {
         use windows_sys::Win32::System::Threading::CreateMutexW;
-        let name = wide("Local\\WispIsland.Instance");
+        let name = wide(&format!("Local\\WispIsland.Instance{}", super::instance_suffix()));
         unsafe {
             let h = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
             if h.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {

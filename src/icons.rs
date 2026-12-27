@@ -225,13 +225,18 @@ pub fn draw(c: &mut Canvas, icon: Icon, cx: f32, cy: f32, size: f32, col: Color)
             }, w, col);
         }
         Icon::Moon => {
-            c.path_fill(|pb| {
-                let m = p(8.0, 8.0);
-                let r = 6.0 * u;
-                pb.push_circle(m.0, m.1, r);
-            }, col);
-            let m = p(11.0, 5.5);
-            c.circle(m.0, m.1, 5.0 * u, (0, 0, 0, 255));
+            // A crescent: the long way round the disc, then back along the bite.
+            let mut pts = Vec::with_capacity(60);
+            let deg = |a: f32| a.to_radians();
+            for i in 0..=36 {
+                let a = deg(-45.0 + 56.2 + (360.0 - 112.4) * i as f32 / 36.0);
+                pts.push(p(8.0 + 6.0 * a.cos(), 8.0 + 6.0 * a.sin()));
+            }
+            for i in 0..=20 {
+                let a = deg(135.0 + 86.1 - 172.2 * i as f32 / 20.0);
+                pts.push(p(10.6 + 5.0 * a.cos(), 5.4 + 5.0 * a.sin()));
+            }
+            c.polygon(&pts, col);
         }
         Icon::Camera => {
             let (x, y) = p(1.5, 4.5);

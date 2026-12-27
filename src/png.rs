@@ -66,12 +66,12 @@ pub fn encode_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encodes a premultiplied tiny-skia pixmap.
+/// Encodes a finished frame (premultiplied, BGRA like every Wisp buffer).
 pub fn encode_pixmap(pm: &tiny_skia::Pixmap) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(pm.data().len());
     for p in pm.pixels() {
         let c = p.demultiply();
-        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+        rgba.extend_from_slice(&[c.blue(), c.green(), c.red(), c.alpha()]);
     }
     encode_rgba(pm.width(), pm.height(), &rgba)
 }

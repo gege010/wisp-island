@@ -7,10 +7,12 @@ mod anim;
 mod bench;
 mod cli;
 mod config;
+mod cover;
 mod day;
 mod gfx;
 mod icons;
 mod island;
+mod live;
 mod lyrics;
 mod net;
 mod platform;
@@ -64,10 +66,16 @@ fn run(args: cli::Args) -> Result<(), String> {
     if let Some(source) = &args.usage {
         let slot = pulse::source_index(source).ok_or("Use --usage claude, codex or custom")?;
         let input = pulse::read_limited(std::io::stdin().lock())?;
-        let snap = pulse::store(&dir, slot, &input)?;
-        platform::notify_running(&dir);
-        // Claude Code shows whatever the status line command prints.
-        println!("{}", pulse::status_line(&snap));
+        // Claude Code shows whatever the status line command prints. Before the
+        // first answer of a session there are no numbers yet, which is fine.
+        match pulse::store(&dir, slot, &input) {
+            Ok(snap) => {
+                platform::notify_running(&dir);
+                println!("{}", pulse::status_line(&snap));
+            }
+            Err(_) if slot == 1 => println!("◔ Wisp"),
+            Err(e) => return Err(e),
+        }
         return Ok(());
     }
     if args.pulse {

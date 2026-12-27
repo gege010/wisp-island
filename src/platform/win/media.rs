@@ -2,8 +2,9 @@
 //! source the volume flyout uses). A worker thread owns the WinRT objects;
 //! events from Windows only wake it, and it posts finished snapshots to the UI.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -26,13 +27,25 @@ pub struct Snapshot {
     pub position: f64,
     pub duration: f64,
     pub can_seek: bool,
-    /// Set only when the track changed and a cover could be read.
-    pub art: Option<(u32, u32, Vec<u8>)>,
     pub track_changed: bool,
+}
+
+/// What happened to the cover. Kept apart from the snapshot, because players
+/// often publish the picture a moment after the title.
+#[derive(Debug)]
+pub enum Cover {
+    /// A new picture: width, height, straight RGBA.
+    Set(u32, u32, Vec<u8>),
+    /// The player has no picture for this song (after waiting for one).
+    Missing,
 }
 
 pub enum Cmd {
     Refresh,
+    /// Song details changed, maybe only the cover.
+    Props,
+    /// Players came or went; event hooks must be made again.
+    Sessions,
     PlayPause,
     Next,
     Prev,
@@ -41,8 +54,21 @@ pub enum Cmd {
 
 pub struct Media {
     pub tx: Sender<Cmd>,
-    pub latest: Arc<Mutex<Option<Snapshot>>>,
+    out: Arc<Mutex<Outbox>>,
 }
+
+#[derive(Default)]
+struct Outbox {
+    snap: Option<Snapshot>,
+    cover: Option<Cover>,
+}
+
+/// Cover size in pixels: enough for the open player at 200% scaling.
+pub const COVER_PX: u32 = 168;
+/// When to look again for a cover that was not ready, in ms after the change.
+const COVER_RETRY: [u64; 6] = [150, 400, 900, 1800, 3500, 7000];
+/// From this many tries on, the song counts as having no picture for now.
+const COVER_GIVE_UP: usize = 3;
 
 const TICKS: f64 = 10_000_000.0;
 
@@ -61,32 +87,120 @@ fn app_name(aumid: &str) -> String {
         }
     }
     let base = aumid.rsplit(['\\', '!']).next().unwrap_or(aumid);
-    base.trim_end_matches(".exe").chars().take(20).collect()
+    let base = base.trim_end_matches(".exe");
+    // "com.maker.player" is an id, not a name: keep its last part.
+    let base = if base.matches('.').count() >= 2 { base.rsplit('.').next().unwrap_or(base) } else { base };
+    let mut c = base.chars();
+    c.next().map(|f| f.to_uppercase().chain(c.take(19)).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn app_ids_become_names() {
+        for (id, name) in [("Spotify.exe", "Spotify"), ("com.hkamori.liner", "Liner"), ("foobar2000.exe", "Foobar2000"), ("Maker.App_x1!Player", "Player")] {
+            assert_eq!(super::app_name(id), name);
+        }
+    }
 }
 
 impl Media {
     pub fn start(hwnd: HWND, msg: u32) -> Self {
         let (tx, rx) = channel();
-        let latest = Arc::new(Mutex::new(None));
-        let (tx2, l2) = (tx.clone(), latest.clone());
+        let out = Arc::new(Mutex::new(Outbox::default()));
+        let (tx2, out2) = (tx.clone(), out.clone());
         let hwnd_val = hwnd as usize;
-        let _ = std::thread::Builder::new().name("wisp-media".into()).spawn(move || {
-            worker(rx, tx2, l2, hwnd_val, msg);
+        let _ = std::thread::Builder::new().name("wisp-media".into()).stack_size(256 * 1024).spawn(move || {
+            worker(rx, tx2, out2, hwnd_val, msg);
         });
         let _ = tx.send(Cmd::Refresh);
-        Self { tx, latest }
+        Self { tx, out }
     }
 
     pub fn send(&self, c: Cmd) {
         let _ = self.tx.send(c);
     }
 
-    pub fn take(&self) -> Option<Snapshot> {
-        self.latest.lock().ok()?.take()
+    pub fn take(&self) -> (Option<Snapshot>, Option<Cover>) {
+        self.out.lock().map(|mut o| (o.snap.take(), o.cover.take())).unwrap_or_default()
     }
 }
 
-fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, latest: Arc<Mutex<Option<Snapshot>>>, hwnd: usize, msg: u32) {
+/// The session to show: the current one, unless it is paused while another
+/// app is playing.
+fn pick(manager: &Manager) -> Option<Session> {
+    let playing = |s: &Session| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).map(|st| st == Status::Playing).unwrap_or(false);
+    let current = manager.GetCurrentSession().ok();
+    if current.as_ref().is_some_and(playing) {
+        return current;
+    }
+    let other = manager.GetSessions().ok().and_then(|list| (0..list.Size().unwrap_or(0)).filter_map(|i| list.GetAt(i).ok()).find(playing));
+    other.or(current)
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
+}
+
+/// The search for the current song's cover.
+#[derive(Default)]
+struct CoverHunt {
+    /// Hash of the picture on screen, to spot a stale one from the last song.
+    shown: u64,
+    /// The picture on screen belongs to the current song.
+    settled: bool,
+    tries: usize,
+    since: Option<Instant>,
+}
+
+impl CoverHunt {
+    fn restart(&mut self) {
+        self.settled = false;
+        self.tries = 0;
+        self.since = Some(Instant::now());
+    }
+
+    /// Time until the next look, or None when there is nothing to wait for.
+    fn wait(&self) -> Option<Duration> {
+        let due = Duration::from_millis(*COVER_RETRY.get(self.tries)?);
+        Some((self.since? + due).saturating_duration_since(Instant::now()))
+    }
+
+    /// Reads the picture once. A picture identical to the last song's may just
+    /// be late, so it is kept on screen but checked again.
+    fn look(&mut self, s: &Session, first: bool) -> Option<Cover> {
+        let bytes = s.TryGetMediaPropertiesAsync().and_then(|op| op.get()).ok().and_then(|p| thumbnail(&p));
+        let found = bytes.as_ref().map(|b| hash(b));
+        if !first {
+            self.tries += 1;
+        }
+        if let (Some(b), Some(h)) = (&bytes, found) {
+            if h == self.shown {
+                self.settled |= self.tries >= COVER_GIVE_UP;
+                if self.settled {
+                    self.since = None;
+                }
+                return None;
+            }
+            if let Some((w, hh, px)) = super::wic::decode_square(b, COVER_PX) {
+                self.shown = h;
+                self.settled = true;
+                self.since = None;
+                return Some(Cover::Set(w, hh, px));
+            }
+        }
+        if self.tries == COVER_GIVE_UP && !self.settled {
+            self.shown = 0;
+            return Some(Cover::Missing);
+        }
+        None
+    }
+}
+
+fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, out: Arc<Mutex<Outbox>>, hwnd: usize, msg: u32) {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
@@ -97,25 +211,71 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, latest: Arc<Mutex<Option<Snapshot>
             let _ = tx.send(Cmd::Refresh);
         }
     };
-    {
-        let w = wake.clone();
-        let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            w();
-            Ok(())
-        }));
-    }
-    let mut watched: Option<Session> = None;
+    let (w1, tx1, tx2) = (wake.clone(), tx.clone(), tx.clone());
+    let _ = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+        w1();
+        Ok(())
+    }));
+    let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = tx1.send(Cmd::Sessions);
+        Ok(())
+    }));
+    let mut watched: Option<(Session, String)> = None;
     let mut last_key = String::new();
     let mut tokens = Vec::new();
-    while let Ok(cmd) = rx.recv() {
-        let session = manager.GetCurrentSession().ok();
+    let mut hunt = CoverHunt::default();
+    loop {
+        // Sleep until Windows reports something, or until a missing cover is
+        // worth another look.
+        let (mut cmd, retry) = match hunt.wait() {
+            Some(d) => match rx.recv_timeout(d) {
+                Ok(c) => (c, false),
+                Err(RecvTimeoutError::Timeout) => (Cmd::Refresh, true),
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+            None => match rx.recv() {
+                Ok(c) => (c, false),
+                Err(_) => return,
+            },
+        };
+        if retry {
+            if let Some((s, _)) = &watched {
+                let cover = hunt.look(s, false);
+                if cover.is_some() {
+                    if let Ok(mut o) = out.lock() {
+                        o.cover = cover;
+                    }
+                    post(hwnd as HWND, msg, 0, 0);
+                }
+            }
+            continue;
+        }
+        // Events come in bursts: wait a moment and read once for all of them.
+        let (mut props, mut rehook) = (false, false);
+        loop {
+            match cmd {
+                Cmd::Props => props = true,
+                Cmd::Sessions => rehook = true,
+                Cmd::Refresh => {}
+                _ => break,
+            }
+            cmd = Cmd::Refresh;
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(c) => cmd = c,
+                Err(_) => break,
+            }
+        }
+        let session = pick(&manager);
+        let id = session.as_ref().and_then(|s| s.SourceAppUserModelId().ok()).map(|h| h.to_string_lossy()).unwrap_or_default();
         let same = match (&session, &watched) {
-            (Some(a), Some(b)) => a == b,
+            (Some(_), Some((_, old))) => *old == id && !rehook,
             (None, None) => true,
             _ => false,
         };
+        // Windows hands out a new object for the same player on every call, so
+        // players are told apart by app id; events are hooked up once.
         if !same {
-            if let Some(old) = watched.take() {
+            if let Some((old, _)) = watched.take() {
                 for (kind, t) in tokens.drain(..) {
                     let _ = match kind {
                         0 => old.RemoveMediaPropertiesChanged(t),
@@ -125,8 +285,8 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, latest: Arc<Mutex<Option<Snapshot>
                 }
             }
             if let Some(s) = &session {
-                let (a, b, c) = (wake.clone(), wake.clone(), wake.clone());
-                if let Ok(t) = s.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| { a(); Ok(()) })) {
+                let (a, b, c) = (tx2.clone(), wake.clone(), wake.clone());
+                if let Ok(t) = s.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| { let _ = a.send(Cmd::Props); Ok(()) })) {
                     tokens.push((0, t));
                 }
                 if let Ok(t) = s.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| { b(); Ok(()) })) {
@@ -136,7 +296,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, latest: Arc<Mutex<Option<Snapshot>
                     tokens.push((2, t));
                 }
             }
-            watched = session.clone();
+            watched = session.clone().map(|s| (s, id));
         }
         if let Some(s) = &session {
             let _ = match cmd {
@@ -144,26 +304,40 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, latest: Arc<Mutex<Option<Snapshot>
                 Cmd::Next => s.TrySkipNextAsync().map(|_| ()),
                 Cmd::Prev => s.TrySkipPreviousAsync().map(|_| ()),
                 Cmd::Seek(p) => s.TryChangePlaybackPositionAsync((p * TICKS) as i64).map(|_| ()),
-                Cmd::Refresh => Ok(()),
+                _ => Ok(()),
             };
-        }
-        // Coalesce bursts of events into one read.
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        while let Ok(c) = rx.try_recv() {
-            if !matches!(c, Cmd::Refresh) {
-                let _ = tx.send(c);
-                break;
-            }
         }
         let snap = match &session {
             Some(s) => read(s, &mut last_key),
             None => {
                 last_key.clear();
-                Snapshot::default()
+                Snapshot { track_changed: true, ..Default::default() }
             }
         };
-        if let Ok(mut l) = latest.lock() {
-            *l = Some(snap);
+        let mut cover = None;
+        match &session {
+            Some(s) => {
+                if snap.track_changed {
+                    hunt.restart();
+                }
+                if props || !hunt.settled {
+                    cover = hunt.look(s, true);
+                }
+            }
+            None => {
+                hunt = CoverHunt::default();
+                cover = Some(Cover::Missing);
+            }
+        }
+        if let Ok(mut o) = out.lock() {
+            // A song change must not get lost when the UI is still busy.
+            let missed = o.snap.as_ref().is_some_and(|p| p.track_changed);
+            let mut snap = snap;
+            snap.track_changed |= missed;
+            o.snap = Some(snap);
+            if cover.is_some() {
+                o.cover = cover;
+            }
         }
         post(hwnd as HWND, msg, 0, 0);
     }
@@ -205,21 +379,29 @@ fn read(s: &Session, last_key: &mut String) -> Snapshot {
     if key != *last_key {
         out.track_changed = true;
         *last_key = key;
-        out.art = props.as_ref().and_then(|p| thumbnail(p));
     }
     out
 }
 
-fn thumbnail(p: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<(u32, u32, Vec<u8>)> {
-    let reference = p.Thumbnail().ok()?;
-    let stream = reference.OpenReadAsync().ok()?.get().ok()?;
-    let size = stream.Size().ok()?;
-    if size == 0 || size > 8 * 1024 * 1024 {
-        return None;
-    }
+/// The encoded picture the player shares, or None when it has none yet.
+fn thumbnail(p: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Vec<u8>> {
+    const MAX: usize = 8 * 1024 * 1024;
+    let stream = p.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
     let reader = DataReader::CreateDataReader(&stream).ok()?;
-    reader.LoadAsync(size as u32).ok()?.get().ok()?;
-    let mut buf = vec![0u8; size as usize];
-    reader.ReadBytes(&mut buf).ok()?;
-    super::wic::decode_square(&buf, 96)
+    // Some players report a size of 0 or hand the picture over in pieces, so
+    // read until the stream ends instead of trusting the size.
+    let mut all = Vec::new();
+    loop {
+        let n = reader.LoadAsync(64 * 1024).ok()?.get().ok()? as usize;
+        if n == 0 {
+            break;
+        }
+        let at = all.len();
+        if at + n > MAX {
+            return None;
+        }
+        all.resize(at + n, 0u8);
+        reader.ReadBytes(&mut all[at..]).ok()?;
+    }
+    (!all.is_empty()).then_some(all)
 }

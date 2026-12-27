@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const SOURCES: [&str; 3] = ["Codex", "Claude Code", "Custom"];
-pub const STALE_AFTER: u64 = 15 * 60;
+pub const STALE_AFTER: u64 = 30 * 60;
 const MAX_INPUT: usize = 1 << 20;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -138,10 +138,28 @@ pub fn load_all(dir: &Path) -> [Snapshot; 3] {
 }
 
 pub fn store(dir: &Path, slot: usize, input: &Value) -> Result<Snapshot, String> {
-    let snap = parse(slot, input, now()).ok_or("No usage percentages between 0 and 100 were found")?;
-    crate::config::write_atomic(&slot_path(dir, slot), &serde_json::to_vec(&snap).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let mut snap = parse(slot, input, now()).ok_or("No usage percentages between 0 and 100 were found")?;
+    if snap.windows.iter().all(|w| w.session_only) {
+        // A new Claude Code session reports its context before its quota; keep
+        // the quota that is already known.
+        let old = load(dir, slot);
+        if old.fresh(snap.updated_at) {
+            let known = old.windows.into_iter().filter(|w| !w.session_only);
+            snap.windows.splice(0..0, known);
+        }
+    }
+    save(dir, slot, &snap)?;
     Ok(snap)
+}
+
+/// Keeps `snap` unless something newer is already stored.
+pub fn store_newer(dir: &Path, slot: usize, snap: &Snapshot) -> bool {
+    load(dir, slot).updated_at < snap.updated_at && save(dir, slot, snap).is_ok()
+}
+
+fn save(dir: &Path, slot: usize, snap: &Snapshot) -> Result<(), String> {
+    crate::config::write_atomic(&slot_path(dir, slot), &serde_json::to_vec(snap).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())
 }
 
 pub fn read_limited(r: impl std::io::Read) -> Result<Value, String> {
@@ -159,6 +177,33 @@ pub fn span(secs: u64) -> String {
         60..=3599 => format!("{}m", secs / 60),
         3600..=86_399 => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
         _ => format!("{}d {}h", secs / 86_400, secs % 86_400 / 3600),
+    }
+}
+
+/// A length of time in the island's language.
+pub fn span_in(secs: u64, en: bool) -> String {
+    if en {
+        return span(secs);
+    }
+    match secs {
+        0..=59 => "<1 mnt".into(),
+        60..=3599 => format!("{} mnt", secs / 60),
+        3600..=86_399 => format!("{} jam {} mnt", secs / 3600, secs % 3600 / 60),
+        _ => format!("{} hari {} jam", secs / 86_400, secs % 86_400 / 3600),
+    }
+}
+
+/// The name of a quota window: "5h" is "5 jam" in Indonesian, where the
+/// letter h would be read as days.
+pub fn window_name(label: &str, en: bool) -> String {
+    let (n, unit) = label.split_at(label.len().saturating_sub(1));
+    if en || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return if !en && label == "Context" { "Konteks".into() } else { label.into() };
+    }
+    match unit {
+        "h" => format!("{n} jam"),
+        "d" => format!("{n} hari"),
+        _ => label.into(),
     }
 }
 
@@ -272,6 +317,147 @@ pub fn sync_codex(dir: &Path, exe: &Path) -> Result<Snapshot, String> {
     store(dir, 0, &value)
 }
 
+/// Days from 1970-01-01 to a civil date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Unix seconds for a UTC time like 2026-12-27T10:53:05.711Z.
+pub fn iso_time(s: &str) -> Option<u64> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let days = days_from_civil(n(0..4)?, n(5..7)?, n(8..10)?);
+    u64::try_from(days * 86_400 + n(11..13)? * 3600 + n(14..16)? * 60 + n(17..19)?).ok()
+}
+
+/// Reads a reset time as Claude Code prints it, "Dec 28, 12:20am" or
+/// "Jan 2, 2027, 4am", in local time (`offset` minutes from UTC).
+fn printed_time(s: &str, now: u64, offset: i64) -> Option<u64> {
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let s = s.split('(').next()?.to_ascii_lowercase();
+    let words: Vec<&str> = s.split([',', ' ']).filter(|w| !w.is_empty() && *w != "at").collect();
+    let clock = words.last()?;
+    let (hm, pm) = clock.strip_suffix("pm").map(|c| (c, true)).or_else(|| clock.strip_suffix("am").map(|c| (c, false)))?;
+    let (h, m) = hm.split_once(':').unwrap_or((hm, "0"));
+    let h = h.parse::<i64>().ok()? % 12 + if pm { 12 } else { 0 };
+    let minute = h * 60 + m.parse::<i64>().ok()?;
+    let local_now = now as i64 + offset * 60;
+    let unix = |days: i64| days * 86_400 + minute * 60 - offset * 60;
+    let at = if words.len() == 1 {
+        // Only a clock time: the next time it comes round.
+        let today = unix(local_now.div_euclid(86_400));
+        if today <= now as i64 { today + 86_400 } else { today }
+    } else {
+        let mon = MONTHS.iter().position(|x| words[0].starts_with(x))? as i64 + 1;
+        let day = words.get(1)?.parse::<i64>().ok()?;
+        match words.get(2).and_then(|w| w.parse::<i64>().ok()).filter(|y| *y > 2000) {
+            Some(y) => unix(days_from_civil(y, mon, day)),
+            None => {
+                // No year is printed for a reset within this year.
+                let y = 1970 + local_now.div_euclid(86_400) * 400 / 146_097;
+                [y - 1, y, y + 1].iter().map(|y| unix(days_from_civil(*y, mon, day))).min_by_key(|t| (t - now as i64).abs())?
+            }
+        }
+    };
+    u64::try_from(at).ok()
+}
+
+/// The quota windows in what Claude Code's own `/usage` command prints.
+pub fn parse_claude_usage(text: &str, now: u64, offset: i64) -> Option<Snapshot> {
+    let mut windows: Vec<Window> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("Current ") else { continue };
+        let Some((name, rest)) = rest.split_once(':') else { continue };
+        let Some(used) = rest.split('%').next().and_then(|n| n.trim().parse::<f64>().ok()).filter(|p| (0.0..=100.0).contains(p)) else { continue };
+        let label = if name.starts_with("session") {
+            "5h".to_string()
+        } else {
+            match name.split_once('(').map(|(_, m)| m.trim_end_matches(')')) {
+                None | Some("all models") => "7d".into(),
+                Some(model) => model.chars().filter(char::is_ascii_alphanumeric).take(12).collect(),
+            }
+        };
+        let resets_at = rest.split_once("resets ").and_then(|(_, t)| printed_time(t, now, offset));
+        if !label.is_empty() && windows.len() < 4 {
+            windows.push(Window { label, left: (100.0 - used).floor() as u8, resets_at, session_only: false });
+        }
+    }
+    (!windows.is_empty()).then_some(Snapshot { updated_at: now, windows })
+}
+
+/// Asks Claude Code for its quota with its own `/usage` command, which runs on
+/// this PC and does not start a conversation. Customisations are left out
+/// (`--safe-mode`) so it is quick and no hook or MCP server is started.
+pub fn sync_claude(dir: &Path, exe: &Path, offset: i64) -> Result<Snapshot, String> {
+    use std::process::{Command, Stdio};
+    let guard = dir.join("claude-usage-off.txt");
+    if guard.exists() {
+        return Err("This Claude Code version is too old to report its quota. Update it, then press Refresh.".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["-p", "/usage", "--output-format", "json", "--safe-mode", "--no-session-persistence"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|_| "Claude Code could not start".to_string())?;
+    let out = child.stdout.take().ok_or("no stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_limited(out));
+    });
+    let answer = rx.recv_timeout(std::time::Duration::from_secs(30));
+    if answer.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let v = answer.map_err(|_| "Claude Code did not answer within 30 seconds".to_string())?.map_err(|_| "Claude Code did not report its quota. Check that it is up to date and signed in.".to_string())?;
+    if v.get("num_turns").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        // An old version took "/usage" for a question. Never ask it again on
+        // its own, because that would use up the quota it should report.
+        let _ = std::fs::write(&guard, "Claude Code answered /usage as a prompt. Delete this file to try again.\n");
+        return Err("This Claude Code version cannot report its quota. Update it, then press Refresh.".into());
+    }
+    let snap = v
+        .get("result")
+        .and_then(Value::as_str)
+        .and_then(|t| parse_claude_usage(t, now(), offset))
+        .ok_or("Claude Code has no quota to report. It needs a Pro, Max or Team plan sign-in.")?;
+    save(dir, 1, &snap)?;
+    Ok(snap)
+}
+
+/// A failed read, in the person's language.
+pub fn explain(e: &str, en: bool) -> String {
+    if en {
+        return e.to_string();
+    }
+    let known = [
+        ("This Claude Code version", "Versi Claude Code ini belum bisa melaporkan kuota. Perbarui dulu, lalu tekan Segarkan."),
+        ("Claude Code could not start", "Claude Code tidak bisa dijalankan"),
+        ("Claude Code did not answer", "Claude Code tidak menjawab dalam 30 detik"),
+        ("Claude Code did not report", "Claude Code tidak melaporkan kuota. Pastikan sudah terbaru dan sudah masuk akun."),
+        ("Claude Code has no quota", "Tidak ada kuota untuk dilaporkan. Claude Code perlu masuk dengan akun Pro, Max, atau Team."),
+        ("Claude Code was not found", "Claude Code tidak ditemukan di PC ini"),
+        ("codex.exe was not found", "codex.exe tidak ditemukan. Pilih di Pengaturan > AI Agent."),
+    ];
+    known.iter().find(|(k, _)| e.starts_with(k)).map(|(_, v)| v.to_string()).unwrap_or_else(|| e.to_string())
+}
+
+/// Lets a pressed Refresh try again after `sync_claude` gave up on a version.
+pub fn retry_claude(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join("claude-usage-off.txt"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +488,29 @@ mod tests {
     }
 
     #[test]
+    fn claude_usage_text() {
+        // 2026-12-27 15:14:00 UTC, printed in Jakarta (UTC+7).
+        let now = iso_time("2026-12-27T15:14:00Z").unwrap();
+        let text = "You are using your subscription\n\nCurrent session: 10% used · 2h 6m of 5h · resets Dec 28, 12:20am (Asia/Jakarta)\nCurrent week (all models): 18% used · day 2 of 7 · resets Jan 2, 2027, 4am (Asia/Jakarta)\nCurrent week (Opus): 3% used\n  82%  Start fresh";
+        let s = parse_claude_usage(text, now, 420).unwrap();
+        let got: Vec<(&str, u8, Option<u64>)> = s.windows.iter().map(|w| (w.label.as_str(), w.left, w.resets_at)).collect();
+        assert_eq!(got, [("5h", 90, iso_time("2026-12-27T17:20:00Z")), ("7d", 82, iso_time("2027-01-01T21:00:00Z")), ("Opus", 97, None)]);
+        assert_eq!(printed_time("Jan 1, 9:05pm", now, 420), iso_time("2027-01-01T14:05:00Z"), "the year rolls over");
+        assert_eq!(printed_time("3:30pm (Asia/Jakarta)", now, 420), iso_time("2026-12-28T08:30:00Z"));
+        assert!(parse_claude_usage("Unknown command", now, 0).is_none());
+    }
+
+    #[test]
+    fn context_alone_keeps_the_known_quota() {
+        let d = tmp();
+        store(&d, 1, &json!({"rate_limits": {"five_hour": {"used_percentage": 40}}})).unwrap();
+        let s = store(&d, 1, &json!({"context_window": {"used_percentage": 5}})).unwrap();
+        assert_eq!(status_line(&s), "◔ 5h 60% · ctx 95%");
+        assert!(!store_newer(&d, 1, &Snapshot { updated_at: 5, windows: Vec::new() }));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn codex_windows_and_bounds() {
         let v = json!({"rateLimits": {"primary": {"usedPercent": 100, "windowDurationMins": 300}, "secondary": {"usedPercent": 3, "windowDurationMins": 10080}}});
         let s = parse(0, &v, 10).unwrap();
@@ -326,5 +535,12 @@ mod tests {
         std::fs::write(d.join("pulse-1.json"), br#"{"updated_at":1,"windows":[{"label":"../x","left":5,"resets_at":null}]}"#).unwrap();
         assert!(load(&d, 1).is_empty(), "labels are validated on load");
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn windows_are_named_in_indonesian() {
+        assert_eq!(["5h", "7d", "Context", "Opus"].map(|w| window_name(w, false)), ["5 jam", "7 hari", "Konteks", "Opus"]);
+        assert_eq!(window_name("5h", true), "5h");
+        assert_eq!(span_in(3 * 86_400 + 7200, false), "3 hari 2 jam");
     }
 }

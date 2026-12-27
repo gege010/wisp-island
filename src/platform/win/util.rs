@@ -42,6 +42,20 @@ pub fn shell_open(target: &str) {
     }
 }
 
+/// Moves a file to the Recycle Bin, where it can be restored.
+pub fn recycle(path: &Path) -> bool {
+    use windows_sys::Win32::UI::Shell::*;
+    let mut from = wide_path(path);
+    from.push(0); // the list of names ends with an empty one
+    unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.as_ptr();
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+        SHFileOperationW(&mut op) == 0
+    }
+}
+
 /// Shows a file selected in Explorer.
 pub fn reveal(path: &Path) {
     let op = wide("open");
@@ -167,5 +181,27 @@ pub fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
         }
         CloseClipboard();
         ok
+    }
+}
+
+pub fn clipboard_text(hwnd: HWND) -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(13 /* CF_UNICODETEXT */);
+        let mut out = None;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let max = GlobalSize(h) / 2;
+                out = Some(from_wide_buf(std::slice::from_raw_parts(p, max.min(2000))));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
     }
 }

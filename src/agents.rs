@@ -33,6 +33,20 @@ impl Home {
         let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Roaming"));
         Some(Self { home, appdata })
     }
+
+    /// %LOCALAPPDATA%, next to the roaming folder.
+    fn local(&self) -> PathBuf {
+        self.appdata.with_file_name("Local")
+    }
+
+    /// Where Claude Desktop keeps its settings: the Store version has a folder
+    /// of its own.
+    fn claude_desktop(&self) -> PathBuf {
+        let store = std::fs::read_dir(self.local().join("Claude-Data")).ok().and_then(|rd| {
+            rd.flatten().map(|e| e.path()).find(|p| p.join("claude_desktop_config.json").is_file())
+        });
+        store.unwrap_or_else(|| self.appdata.join("Claude"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +80,7 @@ impl Kind {
             Kind::Codex => h.home.join(".codex"),
             Kind::Gemini => h.home.join(".gemini"),
             Kind::Cursor => h.home.join(".cursor"),
-            Kind::ClaudeDesktop => h.appdata.join("Claude"),
+            Kind::ClaudeDesktop => h.claude_desktop(),
         }
     }
 
@@ -77,7 +91,7 @@ impl Kind {
             Kind::Codex => h.home.join(".codex").join("config.toml"),
             Kind::Gemini => h.home.join(".gemini").join("settings.json"),
             Kind::Cursor => h.home.join(".cursor").join("mcp.json"),
-            Kind::ClaudeDesktop => h.appdata.join("Claude").join("claude_desktop_config.json"),
+            Kind::ClaudeDesktop => h.claude_desktop().join("claude_desktop_config.json"),
         }
     }
 }
@@ -91,8 +105,17 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn has_wisp_server(v: &Value) -> bool {
-    v.get("mcpServers").and_then(|m| m.get("wisp")).is_some()
+/// Whether Wisp's MCP server is in a JSON config. Claude Code's file can be
+/// large, so everything else in it is skipped instead of loaded.
+fn has_wisp_server(path: &Path) -> bool {
+    use serde::de::IgnoredAny;
+    #[derive(serde::Deserialize)]
+    struct Config {
+        #[serde(rename = "mcpServers", default)]
+        servers: std::collections::HashMap<String, IgnoredAny>,
+    }
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    serde_json::from_reader::<_, Config>(std::io::BufReader::new(f)).is_ok_and(|c| c.servers.contains_key("wisp"))
 }
 
 pub fn status_line_command(exe: &str) -> String {
@@ -107,11 +130,12 @@ pub fn detect(h: &Home) -> Vec<Agent> {
     KINDS
         .iter()
         .map(|&kind| {
-            let found = kind.marker(h).is_dir();
+            // An empty folder can be left behind by an uninstalled app.
+            let found = std::fs::read_dir(kind.marker(h)).is_ok_and(|mut d| d.next().is_some());
             let file = kind.mcp_file(h);
             let mcp = match kind {
                 Kind::Codex => std::fs::read_to_string(&file).map(|s| s.contains("[mcp_servers.wisp]")).unwrap_or(false),
-                _ => read_json(&file).is_some_and(|v| has_wisp_server(&v)),
+                _ => has_wisp_server(&file),
             };
             let status_line = (kind == Kind::ClaudeCode && found).then(|| claude_status_is_ours(h));
             let foreign_status = kind == Kind::ClaudeCode && claude_has_foreign_status_line(h);
@@ -182,7 +206,7 @@ fn toml_string(s: &str) -> String {
 pub fn describe(kind: Kind, h: &Home) -> String {
     let file = kind.mcp_file(h);
     match kind {
-        Kind::ClaudeCode => "Runs `claude mcp add --scope user wisp` so Claude Code can use Wisp's tools, and adds a status line to ~/.claude/settings.json (backed up first) so Agent Pulse shows Claude Code's quota.".into(),
+        Kind::ClaudeCode => "Runs `claude mcp add --scope user wisp` so Claude Code can use Wisp's tools, and adds a status line to ~/.claude/settings.json (backed up first) so the quota also updates while you work in a terminal.".into(),
         Kind::Codex => format!("Adds a [mcp_servers.wisp] block to {} (backed up first).", file.display()),
         _ => format!("Adds a \"wisp\" entry under mcpServers in {} (backed up first).", file.display()),
     }
@@ -285,20 +309,36 @@ pub fn disconnect_status_line(h: &Home) -> Result<(), String> {
     .map(|_| ())
 }
 
-/// Finds a real codex.exe: on PATH, or inside the npm package's vendor folder.
-pub fn find_codex(h: &Home, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    if let Some(p) = path_env {
-        for dir in std::env::split_paths(p) {
-            let exe = dir.join("codex.exe");
-            if exe.is_file() {
-                return Some(exe);
-            }
-        }
-    }
-    let pkg = h.appdata.join("npm").join("node_modules").join("@openai").join("codex");
-    find_named(&pkg, "codex.exe", 6)
+fn on_path(path_env: Option<&std::ffi::OsStr>, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path_env?).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
+/// Finds a real codex.exe: on PATH, inside the npm package, or the one the
+/// Codex desktop app brings.
+pub fn find_codex(h: &Home, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let npm = h.appdata.join("npm").join("node_modules").join("@openai").join("codex");
+    on_path(path_env, "codex.exe")
+        // The file sits seven folders deep in the npm package.
+        .or_else(|| find_named(&npm, "codex.exe", 9))
+        .or_else(|| find_named(&h.local().join("OpenAI").join("Codex").join("bin"), "codex.exe", 3))
+}
+
+/// Finds claude.exe: on PATH, where its installer puts it, inside the npm
+/// package, or the one the Claude desktop app brings.
+pub fn find_claude(h: &Home, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let own = h.home.join(".local").join("bin").join("claude.exe");
+    let npm = h.appdata.join("npm").join("node_modules").join("@anthropic-ai").join("claude-code");
+    on_path(path_env, "claude.exe")
+        .or_else(|| own.is_file().then_some(own))
+        .or_else(|| find_named(&npm, "claude.exe", 5))
+        .or_else(|| find_named(&h.appdata.join("Claude").join("claude-code"), "claude.exe", 4))
+        .or_else(|| {
+            let data = std::fs::read_dir(h.local().join("Claude-Data")).ok()?;
+            data.flatten().find_map(|e| find_named(&e.path().join("claude-code"), "claude.exe", 4))
+        })
+}
+
+/// Looks through folders, newest version first.
 fn find_named(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
     if depth == 0 {
         return None;
@@ -314,7 +354,7 @@ fn find_named(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
         }
     }
     dirs.sort();
-    dirs.iter().find_map(|d| find_named(d, name, depth - 1))
+    dirs.iter().rev().find_map(|d| find_named(d, name, depth - 1))
 }
 
 #[cfg(test)]
@@ -353,6 +393,26 @@ mod tests {
         std::fs::write(&file, "// note\n{}").unwrap();
         assert!(connect_file(Kind::Cursor, &h, "w").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "// note\n{}");
+        let _ = std::fs::remove_dir_all(&h.home);
+    }
+
+    #[test]
+    fn finds_agents_where_their_installers_put_them() {
+        let h = temp_home();
+        let put = |p: PathBuf| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        assert_eq!(find_codex(&h, None), None);
+        let app = put(h.home.join("Local/OpenAI/Codex/bin/9e1d/codex.exe"));
+        assert_eq!(find_codex(&h, None), Some(app));
+        let npm = put(h.appdata.join("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe"));
+        assert_eq!(find_codex(&h, None), Some(npm));
+        let desk = put(h.home.join("Local/Claude-Data/claude_x/claude-code/2.1.9/ab/claude.exe"));
+        assert_eq!(find_claude(&h, None), Some(desk));
+        let own = put(h.home.join(".local/bin/claude.exe"));
+        assert_eq!(find_claude(&h, None), Some(own));
         let _ = std::fs::remove_dir_all(&h.home);
     }
 

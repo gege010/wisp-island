@@ -9,7 +9,7 @@ mod selftest;
 mod shell;
 mod surface;
 mod system;
-mod util;
+pub(crate) mod util;
 mod voice;
 mod watch;
 mod wic;
@@ -52,10 +52,15 @@ const APP_VOICE: u32 = WM_APP + 10;
 const APP_JOBS: u32 = WM_APP + 11;
 const APP_TRANSFER: u32 = WM_APP + 12;
 const APP_QUIT: u32 = WM_APP + 13;
+const APP_AGENTS: u32 = WM_APP + 14;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TICK: usize = 1;
 const TIMER_SLOW: usize = 2;
 const TIMER_SELFTEST: usize = 3;
+/// Small motions (music dots, spinners) run at this many frames a second.
+const AMBIENT_FPS: f64 = 30.0;
+/// An agent that worked at least this long gets a banner when it is done.
+const AGENT_DONE_AFTER: u64 = 15;
 const HOTKEY_VOICE: i32 = 1;
 const HOTKEY_TOGGLE: i32 = 2;
 const REPO: &str = "gege010/wisp-island";
@@ -86,8 +91,18 @@ pub fn attach_console() {
     }
 }
 
+/// WISP_INSTANCE runs a second, separate island (own mutex and window class),
+/// so a build can be tested next to the installed one.
+fn instance_suffix() -> String {
+    std::env::var("WISP_INSTANCE").map(|s| format!(".{s}")).unwrap_or_default()
+}
+
+fn island_class() -> Vec<u16> {
+    wide(&format!("{CLASS_ISLAND}{}", instance_suffix()))
+}
+
 pub(super) fn running_window() -> HWND {
-    let c = wide(CLASS_ISLAND);
+    let c = island_class();
     unsafe { FindWindowW(c.as_ptr(), std::ptr::null()) }
 }
 
@@ -108,7 +123,13 @@ enum Job {
     Lyrics { key: String, cands: Vec<crate::lyrics::Candidate> },
     Translation { key: String, lines: Vec<String> },
     Ping(Option<u32>),
-    Codex(Result<crate::pulse::Snapshot, String>),
+    /// A quota read finished: source, result.
+    Quota(usize, Result<(), String>),
+    /// Online cover search: song, picture (width, height, RGBA).
+    Cover(String, Option<(u32, u32, Vec<u8>)>),
+    Agents(Vec<crate::agents::Agent>, Option<PathBuf>, Option<PathBuf>),
+    /// Connecting or disconnecting an agent finished.
+    AgentChanged { kind: crate::agents::Kind, on: bool, result: Result<String, String> },
     Update(Option<(String, String, Option<String>)>),
     Installed(Result<PathBuf, String>),
     Note(String),
@@ -164,9 +185,21 @@ struct App {
     last_stats: f64,
     selftest: Option<selftest::SelfTest>,
     morph_box: (f32, f32),
-    codex_synced: f64,
+    /// When the last quota read started, per source.
+    synced: [f64; 2],
     started: f64,
-    spare: Option<tiny_skia::Pixmap>,
+    /// What the agent watcher saw last.
+    live: Arc<Mutex<Option<crate::live::Report>>>,
+    /// Working sessions and when they started (Unix seconds).
+    working: Vec<(String, u64)>,
+    /// The hit area under the mouse, to redraw only when it changes.
+    hot: Option<usize>,
+    /// What the mouse button went down on; a click counts only if it also
+    /// goes up there.
+    down: Option<Action>,
+    win_down: Option<WinAction>,
+    /// Something large was closed; give its memory back at the next quiet moment.
+    trim: bool,
     day: crate::day::DayStore,
     last_minute: i32,
     water_at: f64,
@@ -180,7 +213,16 @@ thread_local! {
 }
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+    APP.with(|a| {
+        a.try_borrow_mut().ok().and_then(|mut g| {
+            g.as_mut().map(|app| {
+                // Events must see the real time even if nothing was drawn for a
+                // while; otherwise a new banner would already be over.
+                app.island.now = clock();
+                f(app)
+            })
+        })
+    })
 }
 
 pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), String> {
@@ -206,9 +248,9 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     let mut cfg = Settings::load(&dir);
     cfg.autostart = shell::autostart_enabled();
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
-    register_class(CLASS_ISLAND, Some(island_proc), true);
-    register_class(CLASS_SETTINGS, Some(settings_proc), false);
-    let cname = wide(CLASS_ISLAND);
+    register_class(&island_class(), Some(island_proc), true);
+    register_class(&wide(CLASS_SETTINGS), Some(settings_proc), false);
+    let cname = island_class();
     let title = wide("Wisp");
     let hwnd = unsafe {
         CreateWindowExW(
@@ -238,10 +280,13 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     let privacy = Arc::new(Mutex::new((false, false)));
     watch::watch_downloads(h, APP_DOWNLOADS, downloads.clone());
     watch::watch_privacy(h, APP_PRIVACY, privacy.clone());
+    let live = Arc::new(Mutex::new(None));
+    watch_agents(h, live.clone());
     let mut island = Island::new(cfg);
     island.monitors = surface::monitor_rects().len();
     island.autostart = island.cfg.autostart;
     island.pulse = crate::pulse::load_all(&dir);
+    island.choose_source();
     let app = App {
         lyric_store: crate::lyrics::Store::new(&dir),
         voice: voice::Voice::new(&dir, h, APP_VOICE),
@@ -279,9 +324,14 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         last_stats: -10.0,
         selftest: selftest::SelfTest::from_env(),
         morph_box: (0.0, 0.0),
-        codex_synced: -10_000.0,
+        synced: [-10_000.0; 2],
         started: clock(),
-        spare: None,
+        live,
+        working: Vec::new(),
+        hot: None,
+        trim: true,
+        down: None,
+        win_down: None,
         day: crate::day::DayStore::load(&dir),
         last_minute: -1,
         water_at: 0.0,
@@ -308,6 +358,7 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         a.refresh_outputs();
         a.island.mic_muted = a.audio.mic_muted();
         a.island.stats.battery = system::battery();
+        a.cpu.sample();
         a.update_clock();
         a.refresh_day();
         a.water_at = clock();
@@ -336,8 +387,7 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     Ok(())
 }
 
-fn register_class(name: &str, proc_: WNDPROC, dblclk: bool) {
-    let n = wide(name);
+fn register_class(n: &[u16], proc_: WNDPROC, dblclk: bool) {
     unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -356,10 +406,11 @@ fn register_class(name: &str, proc_: WNDPROC, dblclk: bool) {
 /// Fallbacks taken because DwmFlush did not wait for the display.
 pub(crate) static PACE_FALLBACKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Keeps shape changes in step with the display. DwmFlush waits for the
-/// next refresh (60 to 240 Hz). When it fails or returns at once (no
-/// composition, remote sessions), a high resolution timer holds the frame
-/// to 60 a second, because a plain sleep rounds up to 16 or 31 ms.
+/// Keeps motion even. Shape changes follow the display: DwmFlush waits for
+/// the next refresh (60 to 240 Hz). When it fails or returns at once (no
+/// composition, remote sessions), a high resolution timer holds the frame to
+/// 60 a second, because a plain sleep rounds up to 16 or 31 ms. The same timer
+/// paces the small motions, so music dots move without jitter.
 struct Pacer {
     timer: HANDLE,
 }
@@ -371,11 +422,17 @@ impl Pacer {
         Pacer { timer }
     }
 
-    fn wait(&mut self, start: f64) {
-        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+    fn arm(&self, secs: f64) -> bool {
+        use windows_sys::Win32::System::Threading::SetWaitableTimer;
+        let due: i64 = -((secs * 1e7) as i64).max(1);
+        !self.timer.is_null() && unsafe { SetWaitableTimer(self.timer, &due, 0, None, std::ptr::null(), 0) != 0 }
+    }
+
+    /// Waits for the display's next refresh.
+    fn wait_refresh(&self, start: f64) {
         let t0 = clock();
         let ok = unsafe { DwmFlush() } >= 0;
-        if ok && clock() - t0 > 0.002 {
+        if ok && clock() - t0 > 0.0005 {
             return;
         }
         PACE_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -383,16 +440,20 @@ impl Pacer {
         if left <= 0.0005 {
             return;
         }
-        if self.timer.is_null() {
+        if self.arm(left) {
+            unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.timer, 50) };
+        } else {
             std::thread::sleep(std::time::Duration::from_secs_f64(left));
-            return;
         }
-        let due: i64 = -((left * 1e7) as i64);
+    }
+
+    /// Waits until `secs` have passed or a message arrives.
+    fn wait_or_input(&self, secs: f64) {
         unsafe {
-            if SetWaitableTimer(self.timer, &due, 0, None, std::ptr::null(), 0) != 0 {
-                WaitForSingleObject(self.timer, 50);
+            if self.arm(secs) {
+                MsgWaitForMultipleObjects(1, &self.timer, 0, 100, QS_ALLINPUT);
             } else {
-                std::thread::sleep(std::time::Duration::from_secs_f64(left));
+                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, (secs * 1000.0).ceil() as u32, QS_ALLINPUT);
             }
         }
     }
@@ -401,30 +462,34 @@ impl Pacer {
 fn message_loop() {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
-        let mut pacer = Pacer::new();
+        let pacer = Pacer::new();
+        // When the next frame of a small motion is due.
+        let mut due = 0.0f64;
         loop {
-            let (anim, morph, dirty) = with_app(|a| (a.visible && a.island.animating(), a.island.morphing(), a.dirty)).unwrap_or((false, false, false));
-            if anim || dirty {
-                // Handle everything that is waiting, then draw once.
-                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                    if msg.message == WM_QUIT {
-                        return;
-                    }
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+            // Handle everything that is waiting, then draw at most once.
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    return;
                 }
-                let start = clock();
-                with_app(|a| {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let start = clock();
+            let (anim, morph, dirty) = with_app(|a| (a.visible && a.island.animating(), a.visible && a.island.morphing(), a.dirty)).unwrap_or((false, false, false));
+            if dirty || morph || anim && start >= due {
+                if start >= due {
+                    due = (due + 1.0 / AMBIENT_FPS).max(start);
+                }
+                let moving = with_app(|a| {
                     a.dirty = false;
                     a.frame();
+                    a.visible && a.island.morphing()
                 });
-                if anim && morph {
-                    pacer.wait(start);
-                } else if anim {
-                    // Ambient motion (music dots, voice level) needs about 30
-                    // frames a second; wake early for any input.
-                    MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 33, QS_ALLINPUT);
+                if moving == Some(true) {
+                    pacer.wait_refresh(start);
                 }
+            } else if anim {
+                pacer.wait_or_input(due - start);
             } else {
                 with_app(|a| a.schedule());
                 let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
@@ -436,6 +501,28 @@ fn message_loop() {
             }
         }
     }
+}
+
+/// Follows the coding agents on this PC in the background.
+fn watch_agents(hwnd: usize, out: Arc<Mutex<Option<crate::live::Report>>>) {
+    let Some(home) = crate::agents::Home::from_env() else { return };
+    let _ = std::thread::Builder::new().name("wisp-agents".into()).stack_size(256 * 1024).spawn(move || {
+        let mut watcher = crate::live::Watcher::default();
+        let mut last = None;
+        loop {
+            let r = watcher.scan(&home, &system::agent_alive);
+            // Nobody at work: look less often.
+            let wait = if r.sessions.iter().any(|s| s.busy) { 3 } else if r.sessions.is_empty() { 10 } else { 5 };
+            if last.as_ref() != Some(&r) {
+                if let Ok(mut o) = out.lock() {
+                    *o = Some(r.clone());
+                }
+                last = Some(r);
+                post(hwnd as HWND, APP_AGENTS, 0, 0);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+        }
+    });
 }
 
 impl App {
@@ -469,7 +556,7 @@ impl App {
     }
 
     fn schedule(&mut self) {
-        let wait = (self.island.next_wake() * 1000.0).clamp(16.0, 60_000.0) as u32;
+        let wait = (self.island.next_wake(self.visible) * 1000.0).clamp(16.0, 60_000.0) as u32;
         unsafe {
             SetTimer(self.hwnd, TIMER_TICK, wait, None);
         }
@@ -480,6 +567,7 @@ impl App {
             return false;
         }
         self.visible = on;
+        self.dirty = true;
         unsafe {
             ShowWindow(self.hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
@@ -504,14 +592,16 @@ impl App {
     fn frame(&mut self) {
         let now = clock();
         self.island.tick(now);
+        if !self.visible {
+            return;
+        }
         if let Voice::Listening { since, .. } = self.island.voice {
             self.island.voice = Voice::Listening { level: self.voice.level(), since };
         }
         let mon = self.mon;
         // While the shape moves, draw into one fixed frame that fits every
         // step of the move, so the window is not resized on each frame.
-        let morph = self.island.morphing();
-        if morph {
+        if self.island.morphing() {
             let (tw, th, _) = self.island.target_size();
             let cur = render::frame_size(&self.island, self.island.shape.w.value, self.island.shape.h.value);
             let tgt = render::frame_size(&self.island, tw, th);
@@ -520,23 +610,26 @@ impl App {
             self.morph_box = (0.0, 0.0);
         }
         let t0 = clock();
-        let f = render::render_into(&self.island, &mut self.text, self.scale, self.morph_box, self.spare.take());
+        let (w, h) = render::buffer_size(&self.island, self.scale, self.morph_box);
+        let Some(pm) = self.surface.frame(w, h) else { return };
+        let f = render::draw(&self.island, &mut self.text, self.scale, self.morph_box, pm);
         let t1 = clock();
-        let w = f.pm.width() as i32;
-        let x = mon.left + ((mon.right - mon.left) - w) / 2;
+        let x = mon.left + ((mon.right - mon.left) - w as i32) / 2;
         let y = mon.top;
         self.frame_pos = (x, y);
         self.hits = f.hits;
+        self.trim |= self.island.expanded;
         self.body = f.body;
-        self.surface.present(self.hwnd, &f.pm, x, y, !morph);
+        self.surface.present(self.hwnd, x, y);
         if let Some(st) = &mut self.selftest {
             st.frame((t1 - t0) * 1000.0, (clock() - t1) * 1000.0, t0);
         }
-        // Keep the buffer for the next frame, except once the island has
-        // settled small again, so a closed island holds no large buffer.
-        if morph || self.island.expanded {
-            self.spare = Some(f.pm);
-        }
+    }
+
+    /// The topmost hit area at a point.
+    fn hit_at(&self, p: Option<(f32, f32)>) -> Option<usize> {
+        let (x, y) = p?;
+        self.hits.iter().rposition(|(h, _)| x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h)
     }
 
     fn apply_hotkeys(&mut self) {
@@ -591,24 +684,55 @@ impl App {
     }
 
     fn on_media(&mut self) {
-        let Some(s) = self.media.take() else { return };
+        let (snap, cover) = self.media.take();
         let now = clock();
-        let m = &mut self.island.media;
-        m.available = s.available;
-        m.title = s.title.clone();
-        m.artist = s.artist.clone();
-        m.album = s.album.clone();
-        m.app = s.app.clone();
-        m.playing = s.playing;
-        m.position = s.position;
-        m.duration = s.duration;
-        m.read_at = now;
-        m.can_seek = s.can_seek;
-        if s.track_changed {
-            m.art = s.art.as_ref().and_then(|(w, h, px)| Picture::from_rgba(*w, *h, px));
-            m.accent = m.art.as_ref().map(|p| p.accent());
-            self.load_lyrics();
+        if let Some(s) = snap {
+            let m = &mut self.island.media;
+            let fresh = s.track_changed || !m.available;
+            if !m.available && !s.playing {
+                // Found paused at the start: nothing to show in the closed island.
+                m.paused_at = now - PAUSED_FOR;
+            }
+            m.available = s.available;
+            m.title = s.title;
+            m.artist = s.artist;
+            m.album = s.album;
+            m.app = s.app;
+            m.duration = s.duration;
+            m.can_seek = s.can_seek;
+            m.set_playing(s.playing, now);
+            m.sync_position(s.position, now, fresh);
+            if s.track_changed {
+                m.hold_until = 0.0;
+                self.load_lyrics();
+            }
         }
+        // The last song's cover stays until this one's arrives or is known to
+        // be missing, so the picture never flickers.
+        match cover {
+            Some(media::Cover::Set(w, h, px)) => self.set_cover(Some((w, h, px))),
+            Some(media::Cover::Missing) => {
+                self.set_cover(None);
+                let (t, a) = (self.island.media.title.clone(), self.island.media.artist.clone());
+                if self.island.cfg.online_covers && !t.is_empty() && !a.is_empty() {
+                    let key = self.track_key.clone();
+                    self.spawn(move || {
+                        unsafe {
+                            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+                        }
+                        let px = crate::cover::fetch(&t, &a).and_then(|b| wic::decode_square(&b, media::COVER_PX));
+                        Job::Cover(key, px)
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn set_cover(&mut self, px: Option<(u32, u32, Vec<u8>)>) {
+        let m = &mut self.island.media;
+        m.art = px.and_then(|(w, h, px)| Picture::from_rgba(w, h, &px));
+        m.accent = m.art.as_ref().map(|p| p.accent());
     }
 
     fn load_lyrics(&mut self) {
@@ -683,15 +807,33 @@ impl App {
                     self.island.stats.ping_running = false;
                     self.island.stats.ping_ms = ms;
                 }
-                Job::Codex(r) => {
-                    self.island.pulse_syncing = false;
-                    match r {
-                        Ok(_) => {
-                            self.island.pulse_note.clear();
-                            self.island.pulse = crate::pulse::load_all(&self.dir);
-                        }
-                        Err(e) => self.island.pulse_note = e,
+                Job::Quota(i, r) => {
+                    self.island.pulse_syncing[i] = false;
+                    self.island.pulse_note[i] = r.err().map(|e| crate::pulse::explain(&e, en)).unwrap_or_default();
+                    self.pulse_changed();
+                }
+                Job::Cover(key, px) => {
+                    // The player's own picture wins if it came after all.
+                    if px.is_some() && key == self.track_key && self.island.media.art.is_none() {
+                        self.set_cover(px);
                     }
+                }
+                Job::Agents(list, codex, claude) => {
+                    self.win.agents = list;
+                    self.win.codex = codex.map(|p| p.display().to_string());
+                    self.win.claude = claude.is_some();
+                    self.refresh_window();
+                }
+                Job::AgentChanged { kind, on, result } => {
+                    self.win.busy = None;
+                    let what = match (on, &result) {
+                        (_, Err(e)) => e.clone(),
+                        (true, Ok(n)) if !n.is_empty() => format!("{} {}. {n}", kind.name(), l(en, "connected", "tersambung")),
+                        (true, _) => format!("{} {}", kind.name(), l(en, "connected", "tersambung")),
+                        (false, _) => format!("{} {}", kind.name(), l(en, "disconnected", "dilepas")),
+                    };
+                    self.flash(&what);
+                    self.refresh_agents();
                 }
                 Job::Installed(r) => match r {
                     Ok(exe) => {
@@ -699,16 +841,17 @@ impl App {
                         unsafe { PostQuitMessage(0) };
                     }
                     Err(e) => {
-                        self.win.note = e.clone();
+                        self.flash(&e);
                         self.island.push_toast(ToastKind::Warn, "Update", &e);
                     }
                 },
                 Job::Update(u) => {
+                    self.win.checked = u.is_none();
                     if let Some((v, url, asset)) = &u {
                         self.update_asset = asset.clone();
                         self.win.update = Some(v.clone());
                         if self.island.update.is_none() {
-                            self.island.push_toast(ToastKind::Info, &format!("Wisp {v}"), l(en, "A new version is on GitHub", "Versi baru tersedia di GitHub"));
+                            self.island.push_toast_to(ToastKind::Info, &format!("Wisp {v}"), l(en, "A new version is ready to install", "Versi baru siap dipasang"), Some(Tab::Settings));
                         }
                         self.island.update = Some((v.clone(), url.clone()));
                     }
@@ -746,7 +889,7 @@ impl App {
                         Some(t) => format!("{} · {}", crate::day::hhmm(*t), title),
                         None => title.clone(),
                     };
-                    self.island.push_toast(ToastKind::Agent, l(en, "Added to to-do", "Masuk ke daftar tugas"), &body);
+                    self.island.push_toast_to(ToastKind::Agent, l(en, "Added to to-do", "Masuk ke daftar tugas"), &body, Some(Tab::Today));
                     self.day_changed();
                 }
             } else if let crate::agent::Command::Note { text, .. } = &cmd {
@@ -758,15 +901,92 @@ impl App {
             }
         }
         // Agent Pulse changes also arrive through this ping.
+        self.pulse_changed();
+    }
+
+    /// Shows the stored quotas and warns once when one runs low.
+    fn pulse_changed(&mut self) {
+        let en = self.island.en();
         self.island.pulse = crate::pulse::load_all(&self.dir);
+        self.island.choose_source();
         let t = crate::pulse::now();
         for i in 0..3 {
             let low = self.island.pulse[i].low(t, self.island.cfg.pulse_alert);
             if low && !self.was_low[i] {
-                let w = self.island.pulse[i].lowest(t).map(|w| format!("{} {}% {}", w.label, w.left, l(en, "left", "tersisa"))).unwrap_or_default();
-                self.island.push_toast(ToastKind::Warn, &format!("{} {}", crate::pulse::SOURCES[i], l(en, "quota low", "kuota menipis")), &w);
+                let w = self.island.pulse[i].lowest(t).map(|w| format!("{} {}% {}", crate::pulse::window_name(&w.label, en), w.left, l(en, "left", "tersisa"))).unwrap_or_default();
+                self.island.push_toast_to(ToastKind::Warn, &format!("{} {}", crate::pulse::SOURCES[i], l(en, "quota low", "kuota menipis")), &w, Some(Tab::Agent));
             }
             self.was_low[i] = low;
+        }
+    }
+
+    /// New state from the agent watcher: who works, who just finished.
+    fn on_agents(&mut self) {
+        let Some(r) = self.live.lock().ok().and_then(|mut o| o.take()) else { return };
+        let en = self.island.en();
+        let now = crate::pulse::now();
+        if let Some(q) = &r.codex_quota {
+            if crate::pulse::store_newer(&self.dir, crate::live::CODEX, q) {
+                self.island.pulse_note[crate::live::CODEX].clear();
+                self.pulse_changed();
+            }
+        }
+        for s in &r.sessions {
+            let was = self.working.iter().position(|(id, _)| *id == s.id);
+            match (s.busy, was) {
+                (true, None) => self.working.push((s.id.clone(), if s.slot == crate::live::CLAUDE { s.since.min(now) } else { now })),
+                (false, Some(i)) => {
+                    let (_, since) = self.working.swap_remove(i);
+                    if self.island.cfg.agent_done && now.saturating_sub(since) >= AGENT_DONE_AFTER {
+                        let title = format!("{} {}", crate::pulse::SOURCES[s.slot], l(en, "is done", "selesai"));
+                        let body = format!("{} · {}", s.name, crate::pulse::span_in(now - since, en));
+                        self.island.push_toast_to(ToastKind::Agent, &title, &body, Some(Tab::Agent));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Forget sessions that were closed while working.
+        self.working.retain(|(id, _)| r.sessions.iter().any(|s| s.id == *id));
+        self.island.agents = r.sessions;
+    }
+
+    /// Reads a source's quota in the background, with the agent's own program.
+    fn sync_quota(&mut self, slot: usize) {
+        if slot > 1 || self.island.pulse_syncing[slot] {
+            return;
+        }
+        self.island.pulse_syncing[slot] = true;
+        self.synced[slot] = clock();
+        let dir = self.dir.clone();
+        self.spawn(move || {
+            let r = if slot == crate::live::CODEX {
+                codex_path(&dir).ok_or("codex.exe was not found. Choose it in Settings > AI Agent.".to_string()).and_then(|exe| crate::pulse::sync_codex(&dir, &exe))
+            } else {
+                claude_path().ok_or("Claude Code was not found on this PC".to_string()).and_then(|exe| crate::pulse::sync_claude(&dir, &exe, util::local_offset() as i64))
+            };
+            Job::Quota(slot, r.map(|_| ()))
+        });
+    }
+
+    /// Keeps quotas current: often while Agent Pulse is open or an agent
+    /// works, otherwise just enough to never look out of date.
+    fn auto_quota(&mut self) {
+        let now = clock();
+        if now - self.started < 6.0 || self.selftest.is_some() {
+            return;
+        }
+        let tab = self.island.expanded && self.island.tab == Tab::Agent;
+        let unix = crate::pulse::now();
+        for slot in [crate::live::CODEX, crate::live::CLAUDE] {
+            let on = if slot == crate::live::CODEX { self.island.cfg.codex_auto } else { self.island.cfg.claude_auto };
+            let working = self.island.agents.iter().any(|s| s.slot == slot && s.busy);
+            let every = if tab { 120.0 } else if working { 600.0 } else { 1500.0 };
+            let age = unix.saturating_sub(self.island.pulse[slot].updated_at) as f64;
+            // A failed read waits as long as a good one before the next try.
+            if on && age > every && now - self.synced[slot] > every {
+                self.sync_quota(slot);
+            }
         }
     }
 
@@ -835,6 +1055,7 @@ impl App {
                 Effect::SaveSettings => {
                     self.save();
                     self.apply_hotkeys();
+                    self.update_clock();
                     self.refresh_day();
                     if self.island.cfg.weather && self.island.day.weather.is_none() && clock() - self.weather_at > 20.0 {
                         self.fetch_weather();
@@ -849,13 +1070,14 @@ impl App {
                 }
                 Effect::Translate => self.request_translation(),
                 Effect::PulseSync(i) => {
-                    if i == 0 {
-                        match std::env::var_os("WISP_CODEX_EXE").map(PathBuf::from).or_else(|| self.codex_path()) {
-                            Some(exe) => self.sync_codex(exe),
-                            None => deferred = Some(Deferred::PickCodex),
-                        }
+                    if i == crate::live::CLAUDE {
+                        crate::pulse::retry_claude(&self.dir);
+                    }
+                    self.island.pulse_note[i.min(2)].clear();
+                    if i > 1 {
+                        self.pulse_changed();
                     } else {
-                        self.island.pulse = crate::pulse::load_all(&self.dir);
+                        self.sync_quota(i);
                     }
                 }
                 Effect::Transfer(on) => self.set_transfer(on),
@@ -892,7 +1114,7 @@ impl App {
                                 self.set_transfer(true);
                                 self.island.transfer.hotspot = hs;
                             }
-                            Err(e) => self.island.push_toast(ToastKind::Warn, l(en, "Offline mode", "Mode offline"), &e),
+                            Err(e) => self.island.push_toast(ToastKind::Warn, "Hotspot", &e),
                         }
                     }
                 }
@@ -935,6 +1157,16 @@ impl App {
                 Effect::OpenSettings => {
                     let h = self.hwnd;
                     post(h, APP_SETTINGS, 0, 0);
+                }
+                Effect::About => {
+                    self.win.page = sw::Page::About;
+                    self.island.expanded = false;
+                    post(self.hwnd, APP_SETTINGS, 0, 0);
+                }
+                Effect::AgentSettings => {
+                    self.win.page = sw::Page::Agent;
+                    self.island.expanded = false;
+                    post(self.hwnd, APP_SETTINGS, 0, 0);
                 }
                 Effect::OpenDataFolder => util::shell_open(&self.dir.display().to_string()),
                 Effect::ApplyAutostart(on) => {
@@ -1030,7 +1262,7 @@ impl App {
         let now = clock();
         let due: Vec<String> = self.day.todos.iter().filter(|x| !x.done && x.at == Some(now_min)).map(|x| x.title.clone()).collect();
         for title in due {
-            self.island.push_toast(ToastKind::Info, l(en, "Reminder", "Pengingat"), &title);
+            self.island.push_toast_to(ToastKind::Info, l(en, "Reminder", "Pengingat"), &title, Some(Tab::Today));
         }
         let quiet = self.island.hidden_fullscreen;
         let wm = self.island.cfg.water_minutes as f64 * 60.0;
@@ -1038,7 +1270,7 @@ impl App {
             self.water_at = now;
             if self.day.water < self.island.cfg.water_goal {
                 let body = format!("{} {}/{}", l(en, "Glasses today", "Gelas hari ini"), self.day.water, self.island.cfg.water_goal);
-                self.island.push_toast(ToastKind::Info, l(en, "Time for some water", "Waktunya minum air"), &body);
+                self.island.push_toast_to(ToastKind::Info, l(en, "Time for some water", "Waktunya minum air"), &body, Some(Tab::Today));
             }
         }
         let em = self.island.cfg.eye_minutes as f64 * 60.0;
@@ -1188,72 +1420,100 @@ impl App {
         self.island.lyrics.loading = false;
     }
 
+    /// Looks for the agents in the background; the answer is a `Job::Agents`.
     fn refresh_agents(&mut self) {
-        if let Some(h) = crate::agents::Home::from_env() {
-            self.win.agents = crate::agents::detect(&h);
-        }
-        self.win.codex = self.codex_path().map(|p| p.display().to_string());
-    }
-
-    /// Connects an agent after the person agreed to the described change.
-    fn agent_connect(&mut self, k: crate::agents::Kind) -> Result<String, String> {
-        use crate::agents::{self as ag, Kind};
-        let h = ag::Home::from_env().ok_or("No user folder")?;
-        let exe = util::exe_path().display().to_string();
-        let en = self.island.en();
-        let mut notes = Vec::new();
-        if k == Kind::ClaudeCode {
-            let agent = ag::detect(&h).into_iter().find(|a| a.kind == k);
-            if !agent.as_ref().is_some_and(|a| a.mcp) {
-                run_hidden("claude", &ag::claude_cli_args(true, &exe))
-                    .map_err(|e| format!("{} {e}", l(en, "Claude Code's command did not run:", "Perintah Claude Code gagal:")))?;
-            }
-            match ag::connect_status_line(&h, &exe) {
-                Ok(_) => {}
-                Err(e) => notes.push(e),
-            }
-        } else if let Some(b) = ag::connect_file(k, &h, &exe)? {
-            notes.push(format!("{} {}", l(en, "Backup:", "Cadangan:"), b.display()));
-        }
-        Ok(notes.join("\n"))
-    }
-
-    fn agent_disconnect(&mut self, k: crate::agents::Kind) -> Result<(), String> {
-        use crate::agents::{self as ag, Kind};
-        let h = ag::Home::from_env().ok_or("No user folder")?;
-        if k == Kind::ClaudeCode {
-            let _ = ag::disconnect_status_line(&h);
-            run_hidden("claude", &ag::claude_cli_args(false, ""))
-        } else {
-            ag::disconnect_file(k, &h)
-        }
-    }
-
-    /// The codex.exe the person chose, or else one found on this PC.
-    fn codex_path(&self) -> Option<PathBuf> {
-        std::fs::read_to_string(self.dir.join("codex-path.txt"))
-            .ok()
-            .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| p.is_file())
-            .or_else(|| crate::agents::Home::from_env().and_then(|h| crate::agents::find_codex(&h, std::env::var_os("PATH").as_deref())))
-    }
-
-    fn sync_codex(&mut self, exe: PathBuf) {
-        self.island.pulse_syncing = true;
         let dir = self.dir.clone();
-        self.spawn(move || Job::Codex(crate::pulse::sync_codex(&dir, &exe)));
+        self.spawn(move || {
+            let list = crate::agents::Home::from_env().map(|h| crate::agents::detect(&h)).unwrap_or_default();
+            Job::Agents(list, codex_path(&dir), claude_path())
+        });
     }
 
-    fn click(&mut self, x: f32, y: f32) -> Option<Deferred> {
-        let hit = self.hits.iter().rev().find(|(h, _)| x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h).map(|(_, a)| a.clone());
-        let action = hit?;
+    /// Connects or disconnects an agent in the background, after the person
+    /// agreed to the described change.
+    fn change_agent(&mut self, kind: crate::agents::Kind, on: bool) {
+        if self.win.busy.is_some() {
+            return;
+        }
+        self.win.busy = Some(kind);
+        let en = self.island.en();
+        self.spawn(move || {
+            let result = if on { agent_connect(kind, en) } else { agent_disconnect(kind).map(|_| String::new()) };
+            Job::AgentChanged { kind, on, result }
+        });
+    }
+
+    /// The song position under the mouse, 0 to 1.
+    fn scrub_at(&self, x: f32) -> Option<f32> {
+        let (h, _) = self.hits.iter().find(|(_, a)| *a == Action::Scrub)?;
+        Some(((x - h.x) / h.w).clamp(0.0, 1.0))
+    }
+
+    fn mouse_down(&mut self, x: f32, y: f32) {
+        self.down = self.hit_at(Some((x, y))).map(|i| self.hits[i].1.clone());
+        self.island.pressed = true;
+        self.island.focus_at = None;
+        if self.down == Some(Action::Scrub) {
+            self.island.scrub = self.scrub_at(x);
+            unsafe { SetCapture(self.hwnd) };
+        }
+        self.dirty = true;
+    }
+
+    fn mouse_up(&mut self, x: f32, y: f32) -> Option<Deferred> {
+        self.dirty = true;
+        self.island.pressed = false;
+        let down = self.down.take()?;
+        if let Some(f) = self.island.scrub.take() {
+            unsafe { ReleaseCapture() };
+            let fx = self.island.handle(Action::Seek(f));
+            return self.run(fx);
+        }
+        let up = self.hit_at(Some((x, y))).map(|i| self.hits[i].1.clone())?;
+        (up == down).then(|| self.press(up)).flatten()
+    }
+
+    /// Keys while the island is open.
+    fn key(&mut self, k: u16) -> Option<Deferred> {
+        if !self.island.expanded {
+            return None;
+        }
+        self.dirty = true;
+        let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+        let act = match k {
+            VK_ESCAPE => Action::Collapse,
+            VK_TAB => {
+                self.island.focus_at = next_focus(self.island.focus_at, self.hits.len(), shift);
+                return None;
+            }
+            VK_UP | VK_DOWN => {
+                let tabs = crate::island::panels::TABS;
+                let i = tabs.iter().position(|(t, _)| *t == self.island.tab).unwrap_or(0);
+                let n = tabs.len();
+                self.island.focus_at = None;
+                Action::Tab(tabs[if k == VK_DOWN { (i + 1) % n } else { (i + n - 1) % n }].0)
+            }
+            VK_LEFT | VK_RIGHT if self.island.tab == Tab::Music => Action::SeekBy(if k == VK_RIGHT { 5.0 } else { -5.0 }),
+            VK_SPACE | VK_RETURN => match self.island.focus_at.and_then(|i| self.hits.get(i)) {
+                Some((_, a)) => a.clone(),
+                None if k == VK_SPACE && self.island.tab == Tab::Music => Action::PlayPause,
+                None if k == VK_SPACE && self.island.tab == Tab::Focus => Action::FocusStartPause,
+                None => return None,
+            },
+            _ => return None,
+        };
+        self.press(act)
+    }
+
+    fn press(&mut self, action: Action) -> Option<Deferred> {
         if action == Action::Expand {
             self.activate();
         }
-        if let Action::Toggle(Setting::Voice) = action {
-            // handled through SaveSettings
-        }
         let fx = self.island.handle(action);
+        // Numbers must be there when the page opens, not a moment later.
+        if self.island.expanded && self.island.tab == Tab::Controls && clock() - self.last_stats > 1.5 {
+            self.read_stats();
+        }
         let d = self.run(fx);
         self.refresh_window();
         d
@@ -1275,9 +1535,18 @@ impl App {
 
     /// Light checks every 2 seconds; returns true when the island must redraw.
     fn slow_tick(&mut self) -> bool {
+        if !self.visible {
+            // Nothing draws a hidden island, but its banners and timers go on.
+            self.island.tick(clock());
+        }
         let mut dirty = self.minute_tick();
         self.update_monitor();
         let now = clock();
+        if self.trim && !self.island.expanded && !self.island.animating() && self.settings.is_null() {
+            self.trim = false;
+            self.text.forget();
+            system::trim_heap();
+        }
         let (mon, _) = self.monitor();
         let front = system::front_state(&[self.hwnd, self.settings], &mon);
         let hide = front == system::Front::Fullscreen && self.island.cfg.hide_in_fullscreen && !self.island.expanded;
@@ -1289,14 +1558,7 @@ impl App {
             self.island.peek = peek;
             dirty = true;
         }
-        let agent_tab = self.island.expanded && self.island.tab == Tab::Agent;
-        let due = if agent_tab { 120.0 } else { 900.0 };
-        if self.island.cfg.codex_auto && !self.island.pulse_syncing && now - self.codex_synced > due && now - self.started > 20.0 {
-            self.codex_synced = now;
-            if let Some(exe) = self.codex_path() {
-                self.sync_codex(exe);
-            }
-        }
+        self.auto_quota();
         let pill = self.island.cfg.sys_pill && self.visible && self.island.compact() == Compact::Idle;
         if (pill || self.island.expanded && self.island.tab == Tab::Controls) && now - self.last_stats > 1.5 {
             self.read_stats();
@@ -1324,9 +1586,28 @@ impl App {
         match a {
             WinAction::Page(p) => {
                 self.win.page = p;
+                self.win.scroll = 0;
                 if p == sw::Page::Agent {
                     self.refresh_agents();
                 }
+            }
+            WinAction::Do(act) => {
+                let fx = self.island.handle(act);
+                d = self.run(fx);
+            }
+            WinAction::Monitor(m) => {
+                self.island.cfg.monitor = m;
+                self.save();
+                d = self.run(vec![Effect::Reposition]);
+            }
+            WinAction::Theme(t) => {
+                self.island.cfg.theme = t.into();
+                self.save();
+                self.paint_frame();
+            }
+            WinAction::Break(m) => {
+                self.island.cfg.break_minutes = m;
+                self.save();
             }
             WinAction::Toggle(s) => {
                 let fx = self.island.handle(Action::Toggle(s));
@@ -1367,6 +1648,7 @@ impl App {
             WinAction::OpenData => util::shell_open(&self.dir.display().to_string()),
             WinAction::CheckUpdate => {
                 self.check_update(true);
+                self.win.checked = false;
                 self.flash(l(en, "Checking…", "Mengecek…"));
             }
             WinAction::ShowIsland => {
@@ -1414,14 +1696,7 @@ impl App {
                 self.save();
             }
             WinAction::AgentConnect(k) => d = Some(Deferred::AgentConnect(k)),
-            WinAction::AgentDisconnect(k) => {
-                let msg = match self.agent_disconnect(k) {
-                    Ok(()) => format!("{} {}", k.name(), l(en, "disconnected", "dilepas")),
-                    Err(e) => e,
-                };
-                self.refresh_agents();
-                self.flash(&msg);
-            }
+            WinAction::AgentDisconnect(k) => self.change_agent(k, false),
             WinAction::InstallUpdate => match self.update_asset.clone() {
                 Some(url) => {
                     self.flash(l(en, "Downloading the update…", "Mengunduh update…"));
@@ -1440,8 +1715,19 @@ impl App {
                 self.day_changed();
             }
             WinAction::TodoDelete(id) => {
+                self.win.deleted = self.day.todos.iter().find(|t| t.id == id).cloned();
                 self.day.remove(id);
                 self.day_changed();
+                self.flash(l(en, "Item deleted", "Tugas dihapus"));
+                // Leave time to change one's mind.
+                unsafe { SetTimer(self.settings, 9, 6000, None) };
+            }
+            WinAction::TodoUndo => {
+                if let Some(t) = self.win.deleted.take() {
+                    self.day.todos.push(t);
+                    self.day_changed();
+                }
+                self.win.note.clear();
             }
         }
         self.win.voice_ready = self.voice.ready(&self.island.cfg.voice_model);
@@ -1463,10 +1749,116 @@ impl App {
     }
 
     fn flash(&mut self, note: &str) {
+        if self.win.note != note {
+            self.win.deleted = self.win.deleted.take().filter(|_| note.contains("delet") || note.contains("dihapus"));
+        }
         self.win.note = note.to_string();
         unsafe {
-            SetTimer(self.settings, 9, 1800, None);
+            // Long enough to read: at least 2 seconds, more for long notes.
+            SetTimer(self.settings, 9, (1500 + note.chars().count() as u32 * 55).max(2000), None);
         }
+        self.refresh_window();
+    }
+
+    fn window_dark(&self) -> bool {
+        match self.island.cfg.theme.as_str() {
+            "light" => false,
+            "dark" => true,
+            _ => system::apps_dark(),
+        }
+    }
+
+    /// Gives the settings window's title bar the colour of its content.
+    fn paint_frame(&mut self) {
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+        self.win.dark = self.window_dark();
+        if self.settings.is_null() {
+            return;
+        }
+        let p = sw::palette(self.win.dark);
+        let rgb = |c: crate::gfx::Color| c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16;
+        for (attr, v) in [(DWMWA_USE_IMMERSIVE_DARK_MODE, self.win.dark as u32), (DWMWA_CAPTION_COLOR, rgb(p.side)), (DWMWA_TEXT_COLOR, rgb(p.ink))] {
+            unsafe { DwmSetWindowAttribute(self.settings, attr as u32, &v as *const u32 as *const _, 4) };
+        }
+        self.refresh_window();
+    }
+
+    fn win_hit(&self, lp: LPARAM) -> Option<WinAction> {
+        let (x, y) = lp_xy(lp);
+        let (x, y) = (x as f32 / self.win_scale, y as f32 / self.win_scale);
+        self.win_hits.iter().rev().find(|(h, _)| x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h).map(|(_, a)| a.clone())
+    }
+
+    /// The scale at which the settings window fits the screen it opens on.
+    fn fit_scale(work: &RECT, dpi: f32) -> f32 {
+        let (w, h) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
+        dpi.min(w / (sw::W + 24.0)).min(h / (sw::H + 44.0)).max(0.6)
+    }
+}
+
+/// The next control for the Tab key, going round.
+fn next_focus(at: Option<usize>, n: usize, back: bool) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    Some(match (at, back) {
+        (None, false) => 0,
+        (None, true) => n - 1,
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+    })
+}
+
+fn set_cursor(id: windows_sys::core::PCWSTR) {
+    unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), id)) };
+}
+
+/// The codex.exe the person chose, or else one found on this PC.
+fn codex_path(dir: &std::path::Path) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("WISP_CODEX_EXE") {
+        return Some(p.into());
+    }
+    std::fs::read_to_string(dir.join("codex-path.txt"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_file())
+        .or_else(|| crate::agents::Home::from_env().and_then(|h| crate::agents::find_codex(&h, std::env::var_os("PATH").as_deref())))
+}
+
+fn claude_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("WISP_CLAUDE_EXE") {
+        return Some(p.into());
+    }
+    crate::agents::Home::from_env().and_then(|h| crate::agents::find_claude(&h, std::env::var_os("PATH").as_deref()))
+}
+
+fn agent_connect(k: crate::agents::Kind, en: bool) -> Result<String, String> {
+    use crate::agents::{self as ag, Kind};
+    let h = ag::Home::from_env().ok_or("No user folder")?;
+    let exe = util::exe_path().display().to_string();
+    if k != Kind::ClaudeCode {
+        ag::connect_file(k, &h, &exe)?;
+        return Ok(l(en, "Restart it to load Wisp's tools.", "Buka ulang agar alat Wisp dimuat.").into());
+    }
+    let agent = ag::detect(&h).into_iter().find(|a| a.kind == k);
+    if !agent.is_some_and(|a| a.mcp) {
+        run_claude(&ag::claude_cli_args(true, &exe)).map_err(|e| format!("{} {e}", l(en, "Claude Code's command did not run:", "Perintah Claude Code gagal:")))?;
+    }
+    match ag::connect_status_line(&h, &exe) {
+        Ok(_) => Ok(String::new()),
+        Err(_) if ag::claude_has_foreign_status_line(&h) => Ok(l(en, "Your own status line was kept.", "Status line milikmu tetap dipakai.").into()),
+        Err(e) => Ok(e),
+    }
+}
+
+fn agent_disconnect(k: crate::agents::Kind) -> Result<(), String> {
+    use crate::agents::{self as ag, Kind};
+    let h = ag::Home::from_env().ok_or("No user folder")?;
+    if k == Kind::ClaudeCode {
+        let _ = ag::disconnect_status_line(&h);
+        run_claude(&ag::claude_cli_args(false, ""))
+    } else {
+        ag::disconnect_file(k, &h)
     }
 }
 
@@ -1503,9 +1895,22 @@ fn install_update(url: &str) -> Result<PathBuf, String> {
     Ok(exe)
 }
 
-/// Runs an agent's own command line tool without a console window.
-fn run_hidden(tool: &str, args: &[String]) -> Result<(), String> {
+/// Runs Claude Code's own command line tool without a console window.
+fn run_claude(args: &[String]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    let done = |out: std::io::Result<std::process::Output>| -> Result<(), String> {
+        let out = out.map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let msg = String::from_utf8_lossy(&out.stderr).lines().chain(String::from_utf8_lossy(&out.stdout).lines()).next().unwrap_or("").to_string();
+        Err(if msg.is_empty() { format!("claude exited with {}", out.status) } else { msg })
+    };
+    if let Some(exe) = claude_path() {
+        return done(std::process::Command::new(exe).args(args).creation_flags(0x0800_0000).output());
+    }
+    // Older npm installs only have a claude.cmd on PATH.
+    let tool = "claude";
     let mut line = String::from(tool);
     for a in args {
         if a.contains(' ') || a.is_empty() {
@@ -1515,18 +1920,7 @@ fn run_hidden(tool: &str, args: &[String]) -> Result<(), String> {
             line.push_str(a);
         }
     }
-    let out = std::process::Command::new("cmd.exe")
-        .args(["/d", "/c"])
-        .raw_arg(&line)
-        .creation_flags(0x0800_0000)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let msg = String::from_utf8_lossy(&out.stderr).lines().chain(String::from_utf8_lossy(&out.stdout).lines()).next().unwrap_or("").to_string();
-        Err(if msg.is_empty() { format!("{tool} exited with {}", out.status) } else { msg })
-    }
+    done(std::process::Command::new("cmd.exe").args(["/d", "/c"]).raw_arg(&line).creation_flags(0x0800_0000).output())
 }
 
 /// True when version `a` is newer than `b` (numeric dotted compare).
@@ -1577,19 +1971,7 @@ fn run_deferred(d: Deferred) {
             let (t, title) = (wide(&text), wide("Wisp"));
             let yes = unsafe { MessageBoxW(hwnd, t.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) } == IDYES;
             if yes {
-                with_app(|a| {
-                    let en = a.island.en();
-                    let r = a.agent_connect(k);
-                    a.refresh_agents();
-                    match r {
-                        Ok(note) if note.is_empty() => a.flash(&format!("{what} {}", l(en, "connected", "tersambung"))),
-                        Ok(note) => {
-                            a.flash(&format!("{what} {}", l(en, "connected", "tersambung")));
-                            a.win.note = format!("{what} {}. {}", l(en, "connected", "tersambung"), note.lines().next().unwrap_or(""));
-                        }
-                        Err(e) => a.flash(&e),
-                    }
-                });
+                with_app(|a| a.change_agent(k, true));
             }
         }
         Deferred::PickShelfFile => {
@@ -1604,7 +1986,8 @@ fn run_deferred(d: Deferred) {
             if let Some(p) = shell::open_file(hwnd, l(en, "Choose codex.exe", "Pilih codex.exe"), &[("codex.exe", "codex.exe"), ("Programs", "*.exe")]) {
                 with_app(|a| {
                     let _ = std::fs::write(a.dir.join("codex-path.txt"), p.display().to_string());
-                    a.sync_codex(p);
+                    a.sync_quota(crate::live::CODEX);
+                    a.refresh_agents();
                 });
             }
         }
@@ -1615,6 +1998,11 @@ fn run_deferred(d: Deferred) {
                         a.island.cfg = s;
                         a.save();
                         a.apply_hotkeys();
+                        a.update_monitor();
+                        a.update_clock();
+                        a.refresh_day();
+                        a.paint_frame();
+                        a.dirty = true;
                         a.flash(l(a.island.en(), "Settings imported", "Pengaturan diimpor"));
                     }
                     Err(e) => a.flash(&e),
@@ -1643,22 +2031,27 @@ fn open_settings_window() {
             return;
         }
         let (mon, work) = with_app(|a| a.monitor()).unwrap_or_default();
-        let s = surface::dpi_for_rect(&mon);
+        let dpi = surface::dpi_for_rect(&mon);
+        let s = App::fit_scale(&work, dpi);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         let mut r = RECT { left: 0, top: 0, right: (sw::W * s) as i32, bottom: (sw::H * s) as i32 };
-        AdjustWindowRectExForDpi(&mut r, style, 0, 0, (s * 96.0) as u32);
+        AdjustWindowRectExForDpi(&mut r, style, 0, 0, (dpi * 96.0) as u32);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let x = work.left + ((work.right - work.left) - w) / 2;
         let y = work.top + ((work.bottom - work.top) - h) / 2;
         let c = wide(CLASS_SETTINGS);
-        let t = wide("Wisp");
+        let t = wide(with_app(|a| l(a.island.en(), "Wisp Settings", "Pengaturan Wisp")).unwrap_or("Wisp"));
         let hwnd = CreateWindowExW(0, c.as_ptr(), t.as_ptr(), style, x, y, w, h, std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
         with_app(|a| {
             a.settings = hwnd;
             a.win_scale = s;
             a.win.voice_ready = a.voice.ready(&a.island.cfg.voice_model);
+            a.win.monitors = a.island.monitors;
+            a.paint_frame();
+            a.refresh_agents();
         });
         ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
     }
 }
 
@@ -1677,20 +2070,45 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             }
             let (x, y) = lp_xy(lp);
             a.island.hover = Some((x as f32 / a.scale, y as f32 / a.scale));
-            a.dirty = true;
+            if a.island.scrub.is_some() {
+                a.island.scrub = a.scrub_at(x as f32 / a.scale);
+                a.dirty = true;
+            }
+            let hot = a.hit_at(a.island.hover);
+            a.dirty |= hot != a.hot;
+            a.hot = hot;
         }),
         WM_MOUSELEAVE => with_app(|a| {
             a.tracking = false;
             a.island.hover = None;
-            a.dirty = true;
+            a.dirty |= a.hot.take().is_some();
+        }),
+        WM_LBUTTONDOWN => with_app(|a| {
+            let (x, y) = lp_xy(lp);
+            a.mouse_down(x as f32 / a.scale, y as f32 / a.scale);
         }),
         WM_LBUTTONUP => with_app(|a| {
             let (x, y) = lp_xy(lp);
-            deferred = a.click(x as f32 / a.scale, y as f32 / a.scale);
-            a.dirty = true;
+            deferred = a.mouse_up(x as f32 / a.scale, y as f32 / a.scale);
         }),
+        WM_KEYDOWN => with_app(|a| deferred = a.key(w as u16)),
+        WM_MOUSEWHEEL => with_app(|a| {
+            if a.island.expanded {
+                a.island.wheel(((w >> 16) & 0xFFFF) as i16 > 0);
+                a.dirty = true;
+            }
+        }),
+        WM_SETCURSOR => {
+            let hot = with_app(|a| a.hot.is_some()).unwrap_or(false);
+            set_cursor(if hot { IDC_HAND } else { IDC_ARROW });
+            return 1;
+        }
         WM_LBUTTONDBLCLK => with_app(|a| {
+            // The second press of a quick double click counts like the first.
+            let (x, y) = lp_xy(lp);
+            a.mouse_down(x as f32 / a.scale, y as f32 / a.scale);
             if !a.island.expanded {
+                a.down = None;
                 a.manual_peek = !a.manual_peek;
                 a.island.peek = a.manual_peek;
                 a.dirty = true;
@@ -1707,6 +2125,8 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
         WM_ACTIVATE => with_app(|a| {
             if (w & 0xFFFF) as u32 == WA_INACTIVE && a.island.expanded {
                 a.island.expanded = false;
+                a.island.focus_at = None;
+                a.island.scrub = None;
                 a.dirty = true;
             }
         }),
@@ -1728,7 +2148,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             // The 2 second check redraws only when something changed; the
             // scheduled tick always does.
             let redraw = if w == TIMER_SLOW { a.slow_tick() } else { true };
-            if redraw && a.visible {
+            if redraw {
                 a.update_clock();
                 a.dirty = true;
             }
@@ -1827,6 +2247,10 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             }
             a.dirty = true;
         }),
+        APP_AGENTS => with_app(|a| {
+            a.on_agents();
+            a.dirty = true;
+        }),
         APP_JOBS => with_app(|a| {
             a.on_jobs();
             a.dirty = true;
@@ -1914,7 +2338,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPA
                 with_app(|a| {
                     let (pm, hits) = sw::render(&a.island.cfg, &a.win, &mut a.text, a.win_scale);
                     a.win_hits = hits;
-                    surface::blit(dc, pm);
+                    surface::blit(dc, &pm);
                 });
                 EndPaint(hwnd, &ps);
             }
@@ -1941,28 +2365,108 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPA
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
             return 0;
         }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            with_app(|a| {
+                a.win_down = a.win_hit(lp);
+                a.win.pressed = true;
+                a.win.focus_at = None;
+            });
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+        }
+        WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => {
+            let kind = with_app(|a| {
+                let p = a.win.hover?;
+                if a.win.page == sw::Page::Todo && sw::in_input(p) {
+                    return Some(IDC_IBEAM);
+                }
+                a.win_hits.iter().any(|(h, _)| p.0 >= h.x && p.0 <= h.x + h.w && p.1 >= h.y && p.1 <= h.y + h.h).then_some(IDC_HAND)
+            });
+            set_cursor(kind.flatten().unwrap_or(IDC_ARROW));
+            return 1;
+        }
         WM_LBUTTONUP => {
             with_app(|a| {
-                let (x, y) = lp_xy(lp);
-                let p = (x as f32 / a.win_scale, y as f32 / a.win_scale);
-                let act = a.win_hits.iter().rev().find(|(h, _)| p.0 >= h.x && p.0 <= h.x + h.w && p.1 >= h.y && p.1 <= h.y + h.h).map(|(_, a)| a.clone());
-                if let Some(act) = act {
+                a.win.pressed = false;
+                let down = a.win_down.take();
+                if let Some(act) = a.win_hit(lp).filter(|x| Some(x) == down.as_ref()) {
                     deferred = a.win_action(act);
                     a.dirty = true;
                 }
             });
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
         }
+        WM_KEYDOWN if w as u16 == VK_TAB => {
+            let back = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+            with_app(|a| {
+                a.win.focus_at = next_focus(a.win.focus_at, a.win_hits.len(), back);
+                a.refresh_window();
+            });
+            return 0;
+        }
+        WM_CHAR if (w == 13 || w == 32) && with_app(|a| a.win.focus_at.is_some()).unwrap_or(false) => {
+            with_app(|a| {
+                if let Some((_, act)) = a.win.focus_at.and_then(|i| a.win_hits.get(i)).cloned() {
+                    deferred = a.win_action(act);
+                    a.dirty = true;
+                    a.refresh_window();
+                }
+            });
+        }
+        WM_KEYDOWN if matches!(w as u16, VK_ESCAPE | VK_UP | VK_DOWN) => {
+            let close = with_app(|a| {
+                let todo = a.win.page == sw::Page::Todo;
+                match w as u16 {
+                    // The first Esc clears what is being typed.
+                    VK_ESCAPE => return !(todo && !a.win.input.is_empty()),
+                    k => {
+                        let i = sw::PAGES.iter().position(|p| *p == a.win.page).unwrap_or(0);
+                        let n = sw::PAGES.len();
+                        let next = if k == VK_DOWN { (i + 1) % n } else { (i + n - 1) % n };
+                        a.win_action(WinAction::Page(sw::PAGES[next]));
+                        a.win.focus_at = None;
+                        a.refresh_window();
+                    }
+                }
+                false
+            });
+            if close == Some(true) {
+                unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
+        }
+        WM_MOUSEWHEEL => {
+            with_app(|a| {
+                let up = ((w >> 16) & 0xFFFF) as i16 > 0;
+                let max = if a.win.page == sw::Page::Todo { a.win.todos.len().saturating_sub(sw::TODO_ROWS) } else { 0 };
+                a.win.scroll = if up { a.win.scroll.saturating_sub(1) } else { (a.win.scroll + 1).min(max) };
+                a.refresh_window();
+            });
+            return 0;
+        }
+        WM_SETTINGCHANGE => {
+            with_app(|a| {
+                if a.window_dark() != a.win.dark {
+                    a.paint_frame();
+                }
+            });
+        }
         WM_CHAR => {
             let typed = with_app(|a| {
                 if a.win.page != sw::Page::Todo {
                     return false;
                 }
+                a.win.focus_at = None;
                 match w as u32 {
                     8 => {
                         a.win.input.pop();
                     }
                     13 => a.add_typed_todo(),
+                    22 => {
+                        // Ctrl+V, on one line.
+                        let t = util::clipboard_text(hwnd).unwrap_or_default();
+                        let room = 120usize.saturating_sub(a.win.input.chars().count());
+                        a.win.input.extend(t.trim().chars().map(|c| if c.is_control() { ' ' } else { c }).take(room));
+                    }
                     27 => a.win.input.clear(),
                     c if c >= 32 => {
                         if let Some(ch) = char::from_u32(c) {
@@ -1982,7 +2486,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPA
             }
         }
         WM_TIMER if w == 9 => {
-            with_app(|a| a.win.note.clear());
+            with_app(|a| {
+                a.win.note.clear();
+                a.win.deleted = None;
+            });
             unsafe {
                 KillTimer(hwnd, 9);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -1990,18 +2497,23 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPA
             return 0;
         }
         WM_DPICHANGED => {
-            let s = ((w >> 16) & 0xFFFF) as f32 / 96.0;
-            with_app(|a| a.win_scale = s);
             let r = unsafe { &*(lp as *const RECT) };
             unsafe {
                 SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                let mut c: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut c);
+                with_app(|a| {
+                    a.win_scale = ((c.right as f32) / sw::W).min(c.bottom as f32 / sw::H).max(0.5);
+                    a.refresh_window();
+                });
             }
             return 0;
         }
         WM_DESTROY => {
             with_app(|a| {
                 a.settings = std::ptr::null_mut();
-                a.win_hits.clear();
+                a.win_hits = Vec::new();
+                a.trim = true;
             });
             return 0;
         }

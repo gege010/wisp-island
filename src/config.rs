@@ -53,6 +53,14 @@ pub struct Settings {
     pub sys_pill: bool,
     /// Read Codex's quota from the codex.exe found on this PC, every 15 minutes.
     pub codex_auto: bool,
+    /// Read Claude Code's quota with its own /usage command.
+    pub claude_auto: bool,
+    /// Tell when an agent finishes its work.
+    pub agent_done: bool,
+    /// Look a cover up online when the player shares none.
+    pub online_covers: bool,
+    /// Settings window: "auto" (like Windows), "light" or "dark".
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -94,6 +102,10 @@ impl Default for Settings {
             water_goal: 8,
             sys_pill: false,
             codex_auto: true,
+            claude_auto: true,
+            agent_done: true,
+            online_covers: true,
+            theme: "auto".into(),
         }
     }
 }
@@ -135,6 +147,9 @@ impl Settings {
         }
         if self.monitor != "primary" && self.monitor != "cursor" && self.monitor.parse::<u8>().is_err() {
             self.monitor = "primary".into();
+        }
+        if !matches!(self.theme.as_str(), "auto" | "light" | "dark") {
+            self.theme = "auto".into();
         }
         self.pulse_alert = self.pulse_alert.clamp(5, 50);
         if self.translate_to.len() > 8 || !self.translate_to.chars().all(|c| c.is_ascii_alphabetic() || c == '-') {

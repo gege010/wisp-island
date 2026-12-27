@@ -1,10 +1,14 @@
 //! Drawing in logical units. A `Canvas` wraps a tiny-skia pixmap, a DPI scale
 //! and the text engine, so UI code reads like a layout and never multiplies by
 //! the scale by hand.
+//!
+//! Pixels are kept in Windows' own order (blue, green, red, alpha) from the
+//! start, so a frame is drawn straight into the bitmap Windows shows and never
+//! has to be converted or copied. `bgra` is the one place that swaps colours.
 
 use tiny_skia::{
-    FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Paint, PathBuilder,
-    Pattern, Pixmap, Point, SpreadMode, Stroke, Transform,
+    FillRule, FilterQuality, IntSize, LineCap, LineJoin, Paint, PathBuilder,
+    Pattern, Pixmap, PixmapMut, SpreadMode, Stroke, Transform,
 };
 
 use crate::text::{Align, Clip, Text, Weight};
@@ -22,9 +26,14 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
     (l(a.0, b.0), l(a.1, b.1), l(a.2, b.2), l(a.3, b.3))
 }
 
+/// A tiny-skia colour with red and blue swapped, for the BGRA buffers.
+pub fn bgra(c: Color) -> tiny_skia::Color {
+    tiny_skia::Color::from_rgba8(c.2, c.1, c.0, c.3)
+}
+
 fn paint(c: Color) -> Paint<'static> {
     let mut p = Paint::default();
-    p.set_color_rgba8(c.0, c.1, c.2, c.3);
+    p.set_color(bgra(c));
     p.anti_alias = true;
     p
 }
@@ -65,9 +74,9 @@ impl Picture {
         for p in rgba.chunks_exact(4) {
             let a = p[3] as u32;
             data.extend_from_slice(&[
-                (p[0] as u32 * a / 255) as u8,
-                (p[1] as u32 * a / 255) as u8,
                 (p[2] as u32 * a / 255) as u8,
+                (p[1] as u32 * a / 255) as u8,
+                (p[0] as u32 * a / 255) as u8,
                 p[3],
             ]);
         }
@@ -79,7 +88,7 @@ impl Picture {
         let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
         for p in self.pm.pixels().iter().step_by(7) {
             let c = p.demultiply();
-            let (cr, cg, cb) = (c.red() as i32, c.green() as i32, c.blue() as i32);
+            let (cr, cg, cb) = (c.blue() as i32, c.green() as i32, c.red() as i32);
             let max = cr.max(cg).max(cb);
             let min = cr.min(cg).min(cb);
             // Weight saturated, mid-bright pixels more than grey ones.
@@ -102,7 +111,7 @@ impl Picture {
 }
 
 pub struct Canvas<'a> {
-    pub pm: &'a mut Pixmap,
+    pub pm: PixmapMut<'a>,
     pub s: f32,
     pub text: &'a mut Text,
     pub ox: f32,
@@ -110,7 +119,7 @@ pub struct Canvas<'a> {
 }
 
 impl<'a> Canvas<'a> {
-    pub fn new(pm: &'a mut Pixmap, s: f32, text: &'a mut Text) -> Self {
+    pub fn new(pm: PixmapMut<'a>, s: f32, text: &'a mut Text) -> Self {
         Self { pm, s, text, ox: 0.0, oy: 0.0 }
     }
 
@@ -131,22 +140,6 @@ impl<'a> Canvas<'a> {
         if let Some(p) = rrect_path(x + width / 2.0, y + width / 2.0, w - width, h - width, r) {
             let st = Stroke { width, ..Stroke::default() };
             self.pm.stroke_path(&p, &paint(c), &st, self.t(), None);
-        }
-    }
-
-    pub fn vgradient(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, top: Color, bottom: Color) {
-        let Some(p) = rrect_path(x, y, w, h, r) else { return };
-        let stops = vec![
-            GradientStop::new(0.0, tiny_skia::Color::from_rgba8(top.0, top.1, top.2, top.3)),
-            GradientStop::new(1.0, tiny_skia::Color::from_rgba8(bottom.0, bottom.1, bottom.2, bottom.3)),
-        ];
-        if let Some(shader) =
-            LinearGradient::new(Point::from_xy(0.0, y), Point::from_xy(0.0, y + h), stops, SpreadMode::Pad, Transform::identity())
-        {
-            let mut pt = Paint::default();
-            pt.shader = shader;
-            pt.anti_alias = true;
-            self.pm.fill_path(&p, &pt, FillRule::Winding, self.t(), None);
         }
     }
 
@@ -228,30 +221,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Soft drop shadow made of stacked translucent rounded rectangles.
-    /// Soft drop shadow: stacked translucent layers, each filled only where it
-    /// sticks out from under the shape (even-odd with the shape as a hole).
-    /// The island body is opaque, so the result looks the same as full layers
-    /// at a fraction of the fill cost.
-    pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32, strength: f32) {
-        let layers = 7;
-        for i in (1..=layers).rev() {
-            let t = i as f32 / layers as f32;
-            let grow = spread * t;
-            let a = (strength * (1.0 - t).powf(1.6) * 60.0 / layers as f32 * 2.2).min(255.0) as u8;
-            if a == 0 {
-                continue;
-            }
-            let mut pb = PathBuilder::new();
-            push_rrect(&mut pb, x - grow, y - grow * 0.55 + spread * 0.35, w + grow * 2.0, h + grow * 2.0, r + grow);
-            // The hole stays inside the (squircle) body, so no wedge shows at corners.
-            push_rrect(&mut pb, x + 1.5, y + 1.5, w - 3.0, h - 3.0, r * 1.45);
-            if let Some(p) = pb.finish() {
-                self.pm.fill_path(&p, &paint((0, 0, 0, a)), FillRule::EvenOdd, self.t(), None);
-            }
-        }
-    }
-
     pub fn picture(&mut self, pic: &Picture, x: f32, y: f32, w: f32, h: f32, r: f32, alpha: f32) {
         let Some(p) = rrect_path(x, y, w, h, r) else { return };
         let sx = w / pic.pm.width() as f32;
@@ -296,7 +265,7 @@ impl<'a> Canvas<'a> {
     ) -> f32 {
         let k = self.s;
         self.text.draw(
-            self.pm,
+            &mut self.pm,
             s,
             (x + self.ox) * k,
             (cy + self.oy) * k,
@@ -314,6 +283,106 @@ impl<'a> Canvas<'a> {
         self.text.measure(s, size * self.s, weight, 0.0) / self.s
     }
 
+}
+
+/// The island's body: a smooth-cornered dark shape with a vertical gradient,
+/// a hairline rim and a soft shadow.
+pub struct Body {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub r: f32,
+    /// Square top corners, attached to the screen edge.
+    pub notch: bool,
+    pub top: Color,
+    pub bottom: Color,
+    /// How far down the top colour reaches.
+    pub lift: f32,
+    pub shadow: f32,
+    pub spread: f32,
+}
+
+/// Draws the body on an empty buffer, straight from the distance to the
+/// shape's edge. This is the only thing that touches every pixel of a frame:
+/// the middle of each row is one solid run, and only the corners need maths,
+/// which makes it many times faster than filling paths and gives a shadow
+/// without steps.
+pub fn draw_body(pm: &mut PixmapMut, s: f32, b: &Body) {
+    let (pw, ph) = (pm.width() as usize, pm.height() as usize);
+    let (x, w) = (b.x * s, b.w * s);
+    let (mut y, mut h) = (b.y * s, b.h * s);
+    let half = w.min(h) / 2.0;
+    let r = (b.r * s).min(half);
+    // A pill gets true round ends; larger bodies ease into a squircle.
+    let k = ((half - r) / r.max(1.0)).clamp(0.0, 1.0);
+    let e = (r * (1.0 + 0.28 * k)).min(half).max(0.5);
+    let k = k * 0.55;
+    let (body_top, body_h) = (y, h);
+    if b.notch {
+        y -= 2.0 * e;
+        h += 2.0 * e;
+    }
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let (ix, iy) = (w / 2.0 - e, h / 2.0 - e);
+    let spread = b.spread * s;
+    let drop = spread * 0.28;
+    let corner = |qx: f32, qy: f32| -> f32 {
+        if qx <= 0.0 || qy <= 0.0 {
+            return qx.max(qy) - e;
+        }
+        let (a, c) = (qx * qx, qy * qy);
+        let n2 = (a + c).sqrt();
+        let n4 = (a * a + c * c).sqrt().sqrt();
+        n2 + (n4 - n2) * k - e
+    };
+    let shade = |d: f32| -> f32 {
+        // Full strength only right under the body, fading from there on.
+        let t = (1.0 - (d + drop) / (spread + drop)).clamp(0.0, 1.0);
+        t * t * t * b.shadow * 92.0
+    };
+    let pixel = |qx: f32, qy: f32, sy: f32, base: [f32; 3], rim: f32| -> u32 {
+        let d = corner(qx, qy);
+        let cov = (0.5 - d).clamp(0.0, 1.0);
+        let light = if d > -1.6 { rim * (1.0 - (d + 0.7).abs()).clamp(0.0, 1.0) } else { 0.0 };
+        let sh = if cov < 1.0 { shade(corner(qx, sy)) } else { 0.0 };
+        let c = |v: f32| ((v + light) * cov + 0.5) as u32;
+        let a = (255.0 * cov + sh * (1.0 - cov) + 0.5) as u32;
+        c(base[2]) | c(base[1]) << 8 | c(base[0]) << 16 | a << 24
+    };
+    // Little-endian pixels: blue is the lowest byte.
+    let (_, px, _) = unsafe { pm.data_mut().align_to_mut::<u32>() };
+    if px.len() < pw * ph {
+        return;
+    }
+    let left = ((x + e).ceil().max(0.0) as usize).min(pw);
+    let right = ((x + w - e).floor().max(0.0) as usize).clamp(left, pw);
+    let first = ((x - spread).floor().max(0.0)) as usize;
+    let last = ((x + w + spread).ceil().max(0.0) as usize).clamp(right, pw);
+    let lift = (b.lift * s).max(1.0);
+    for row in 0..ph {
+        let fy = row as f32 + 0.5;
+        let qy = (fy - cy).abs() - iy;
+        let sy = (fy - drop - cy).abs() - iy;
+        if qy - e > spread + drop {
+            continue;
+        }
+        let t = ((fy - body_top) / lift).clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        let m = |a: u8, c: u8| a as f32 + (c as f32 - a as f32) * t;
+        let base = [m(b.top.0, b.bottom.0), m(b.top.1, b.bottom.1), m(b.top.2, b.bottom.2)];
+        // The rim catches more light near the top.
+        let rim = 30.0 - 16.0 * ((fy - body_top) / body_h).clamp(0.0, 1.0);
+        let line = &mut px[row * pw..(row + 1) * pw];
+        let mid = pixel(-1.0e4, qy, sy, base, rim);
+        line[left..right].fill(mid);
+        for (i, p) in line[first.min(left)..left].iter_mut().enumerate() {
+            *p = pixel((((first + i) as f32 + 0.5) - cx).abs() - ix, qy, sy, base, rim);
+        }
+        for (i, p) in line[right..last].iter_mut().enumerate() {
+            *p = pixel((((right + i) as f32 + 0.5) - cx).abs() - ix, qy, sy, base, rim);
+        }
+    }
 }
 
 /// Copies `src` onto `dst` at device offset (dx, dy) with source-over.

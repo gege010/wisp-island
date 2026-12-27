@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, VariableFont};
-use tiny_skia::Pixmap;
+use tiny_skia::PixmapMut;
 
 use crate::gfx::Color;
 
@@ -99,6 +99,11 @@ impl Text {
         self.fallback_loader = Some(f);
         self.fallbacks_loaded = false;
         self.fallbacks.clear();
+    }
+
+    /// Drops the drawn glyphs; the few a closed island needs come back at once.
+    pub fn forget(&mut self) {
+        self.cache = HashMap::with_capacity(64);
     }
 
     fn face(&mut self, weight: u16) -> &Face {
@@ -213,7 +218,7 @@ impl Text {
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
-        pm: &mut Pixmap,
+        pm: &mut PixmapMut,
         text: &str,
         x: f32,
         cy: f32,
@@ -259,7 +264,7 @@ impl Default for Text {
 
 /// Blends an 8-bit coverage mask in `color` onto a premultiplied pixmap.
 #[allow(clippy::too_many_arguments)]
-pub fn blit_alpha(pm: &mut Pixmap, alpha: &[u8], w: u32, h: u32, x: i32, y: i32, color: Color, clip: Clip) {
+pub fn blit_alpha(pm: &mut PixmapMut, alpha: &[u8], w: u32, h: u32, x: i32, y: i32, color: Color, clip: Clip) {
     let pw = pm.width() as i32;
     let ph = pm.height() as i32;
     let cx0 = (clip.x0.floor() as i32).max(0);
@@ -267,7 +272,8 @@ pub fn blit_alpha(pm: &mut Pixmap, alpha: &[u8], w: u32, h: u32, x: i32, y: i32,
     let cx1 = (clip.x1.ceil() as i32).min(pw);
     let cy1 = (clip.y1.ceil() as i32).min(ph);
     let data = pm.data_mut();
-    let (r, g, b, a) = (color.0 as u32, color.1 as u32, color.2 as u32, color.3 as u32);
+    // The buffer is BGRA (see gfx.rs).
+    let (r, g, b, a) = (color.2 as u32, color.1 as u32, color.0 as u32, color.3 as u32);
     for row in 0..h as i32 {
         let ty = y + row;
         if ty < cy0 || ty >= cy1 {
@@ -303,8 +309,8 @@ mod tests {
         let regular = t.measure("Wisp island", 16.0, Weight::Regular, 0.0);
         let bold = t.measure("Wisp island", 16.0, Weight::Bold, 0.0);
         assert!(regular > 50.0 && bold >= regular * 0.98, "{regular} {bold}");
-        let mut pm = Pixmap::new(200, 40).unwrap();
-        let wd = t.draw(&mut pm, "Hello", 0.0, 20.0, 200.0, 18.0, Weight::Bold, 0.0, (255, 255, 255, 255), Align::Left, None);
+        let mut pm = tiny_skia::Pixmap::new(200, 40).unwrap();
+        let wd = t.draw(&mut pm.as_mut(), "Hello", 0.0, 20.0, 200.0, 18.0, Weight::Bold, 0.0, (255, 255, 255, 255), Align::Left, None);
         assert!(wd > 30.0);
         let lit = pm.data().chunks(4).filter(|p| p[3] > 0).count();
         assert!(lit > 100, "{lit}");

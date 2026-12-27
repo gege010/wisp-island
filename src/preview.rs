@@ -38,12 +38,12 @@ fn settle(m: &mut Island) {
 
 fn shot(m: &mut Island, text: &mut Text, dir: &Path, name: &str) -> std::io::Result<()> {
     settle(m);
-    let frame = render::render(m, text, 2.0);
+    let (pm, _) = render::render(m, text, 2.0);
     // Put the island on a soft desktop-like backdrop.
-    let (w, h) = (frame.pm.width() + 48, frame.pm.height() + 24);
+    let (w, h) = (pm.width() + 48, pm.height() + 24);
     let mut bg = tiny_skia::Pixmap::new(w, h).unwrap();
-    bg.fill(tiny_skia::Color::from_rgba8(236, 238, 242, 255));
-    crate::gfx::composite(&mut bg, &frame.pm, 24, 0);
+    bg.fill(tiny_skia::Color::from_rgba8(242, 238, 236, 255));
+    crate::gfx::composite(&mut bg, &pm, 24, 0);
     std::fs::write(dir.join(name), crate::png::encode_pixmap(&bg))
 }
 
@@ -80,6 +80,7 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
         accent: Some(art.accent()),
         art: Some(art),
         can_seek: true,
+        ..Default::default()
     };
     m.eq_phase = 2.1;
     shot(&mut m, &mut text, dir, "03-media.png")?;
@@ -116,6 +117,22 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.expanded = true;
     m.tab = Tab::Music;
     shot(&mut m, &mut text, dir, "20-music.png")?;
+    // The same tab with the mouse on the position bar, and on a symbol.
+    let pointed = |m: &mut Island, text: &mut Text, what: fn(&Action) -> bool| {
+        let (_, f) = render::render(m, text, 1.0);
+        m.hover = f.hits.iter().find(|(_, a)| what(a)).map(|(h, _)| (h.x + h.w * 0.6, h.y + h.h / 2.0));
+    };
+    pointed(&mut m, &mut text, |a| *a == Action::ToggleTranslate);
+    shot(&mut m, &mut text, dir, "20b-music-hint.png")?;
+    pointed(&mut m, &mut text, |a| *a == Action::Scrub);
+    m.scrub = Some(0.6);
+    m.focus_at = Some(2);
+    shot(&mut m, &mut text, dir, "20c-music-seek.png")?;
+    m.scrub = None;
+    m.focus_at = None;
+    pointed(&mut m, &mut text, |a| *a == Action::Tab(Tab::Agent));
+    shot(&mut m, &mut text, dir, "20d-rail-hint.png")?;
+    m.hover = None;
     m.tab = Tab::Agent;
     let t = crate::pulse::now();
     m.pulse[0] = Snapshot { updated_at: t - 30, windows: vec![
@@ -128,13 +145,15 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
         Window { label: "Context".into(), left: 58, resets_at: None, session_only: true },
     ] };
     m.pulse_source = 1;
+    let live = |slot, id: &str, name: &str, busy| crate::live::Session { slot, id: id.into(), name: name.into(), busy, since: t };
+    m.agents = vec![live(1, "a", "Release checklist", true), live(1, "b", "docs", false), live(0, "c", "api-server", true)];
     shot(&mut m, &mut text, dir, "21-agent-pulse.png")?;
     m.tab = Tab::Inbox;
     m.inbox = vec![
-        Notice { at: t - 40, kind: ToastKind::File, title: "Photo from phone".into(), body: "IMG_2041.jpg saved to Downloads".into() },
-        Notice { at: t - 600, kind: ToastKind::Agent, title: "Claude Code".into(), body: "Tests passed on branch release".into() },
-        Notice { at: t - 4000, kind: ToastKind::Warn, title: "Codex quota low".into(), body: "7d window has 13% left".into() },
-        Notice { at: t - 9000, kind: ToastKind::Done, title: "Focus done".into(), body: "Time for a short break".into() },
+        Notice { at: t - 40, kind: ToastKind::File, title: "Photo from phone".into(), body: "IMG_2041.jpg saved to Downloads".into(), go: Some(Tab::Transfer) },
+        Notice { at: t - 600, kind: ToastKind::Agent, title: "Claude Code".into(), body: "Tests passed on branch release".into(), go: None },
+        Notice { at: t - 4000, kind: ToastKind::Warn, title: "Codex quota low".into(), body: "7d window has 13% left".into(), go: Some(Tab::Agent) },
+        Notice { at: t - 9000, kind: ToastKind::Done, title: "Focus done".into(), body: "Time for a short break".into(), go: Some(Tab::Focus) },
     ];
     shot(&mut m, &mut text, dir, "22-inbox.png")?;
     m.tab = Tab::Transfer;

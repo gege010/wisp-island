@@ -1,10 +1,10 @@
 //! Drawing the island: the ink body, the breath line, and the compact states.
 //! Expanded panels live in `panels.rs`.
 
-use tiny_skia::{PathBuilder, Pixmap};
+use tiny_skia::{Pixmap, PixmapMut};
 
 use crate::config::Shape;
-use crate::gfx::{Canvas, Color, mix, with_alpha};
+use crate::gfx::{Body, Canvas, Color, draw_body, mix, with_alpha};
 use crate::icons::{self, Icon};
 use crate::island::model::*;
 use crate::island::panels;
@@ -12,50 +12,25 @@ use crate::island::widgets::{Style, Ui};
 use crate::text::{Align, Text, Weight};
 use crate::theme::*;
 
+/// What a drawn frame leaves behind for the mouse.
 pub struct Frame {
-    pub pm: Pixmap,
     /// Hit areas in logical units relative to the frame.
     pub hits: Vec<(Hit, Action)>,
     /// Island body in logical units relative to the frame.
     pub body: Hit,
-    #[allow(dead_code)]
-    pub scale: f32,
-}
-
-/// Continuous-curvature rectangle ("squircle") used for the island body.
-pub fn squircle(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32, square_top: bool) {
-    let r = r.min(w / 2.0).min(h / 2.0);
-    // Smoothed corner: the curve starts 1.28r from the corner instead of r.
-    let e = (r * 1.28).min(w / 2.0).min(h / 2.0);
-    let k1 = e * 0.36;
-    let k2 = r * 0.18;
-    if square_top {
-        pb.move_to(x, y);
-        pb.line_to(x + w, y);
-    } else {
-        pb.move_to(x + e, y);
-        pb.line_to(x + w - e, y);
-        pb.cubic_to(x + w - e + k1 + k2 * 2.0, y, x + w, y + e - k1 - k2 * 2.0, x + w, y + e);
-    }
-    pb.line_to(x + w, y + h - e);
-    pb.cubic_to(x + w, y + h - e + k1 + k2 * 2.0, x + w - e + k1 + k2 * 2.0, y + h, x + w - e, y + h);
-    pb.line_to(x + e, y + h);
-    pb.cubic_to(x + e - k1 - k2 * 2.0, y + h, x, y + h - e + k1 + k2 * 2.0, x, y + h - e);
-    if square_top {
-        pb.line_to(x, y);
-    } else {
-        pb.line_to(x, y + e);
-        pb.cubic_to(x, y + e - k1 - k2 * 2.0, x + e - k1 - k2 * 2.0, y, x + e, y);
-    }
-    pb.close();
 }
 
 /// Ink: near-black with a faint cool lift at the top.
-const INK_TOP: Color = (26, 28, 33, 255);
-const INK_BOTTOM: Color = (6, 7, 9, 255);
+const INK_TOP: Color = (27, 29, 34, 255);
+const INK_BOTTOM: Color = (12, 13, 16, 255);
+const INK_COMPACT: Color = (15, 16, 19, 255);
 
-pub fn render(m: &Island, text: &mut Text, scale: f32) -> Frame {
-    render_into(m, text, scale, (0.0, 0.0), None)
+/// Draws one frame into a buffer of its own (previews and timings).
+pub fn render(m: &Island, text: &mut Text, scale: f32) -> (Pixmap, Frame) {
+    let (w, h) = buffer_size(m, scale, (0.0, 0.0));
+    let mut pm = Pixmap::new(w, h).unwrap();
+    let f = draw(m, text, scale, (0.0, 0.0), pm.as_mut());
+    (pm, f)
 }
 
 /// The frame size (logical) a given island size needs.
@@ -64,105 +39,75 @@ pub fn frame_size(m: &Island, w: f32, h: f32) -> (f32, f32) {
     (w + SHADOW_PAD * 2.0, top + h + SHADOW_PAD + 6.0)
 }
 
-/// Draws into a frame at least `min` (logical) in size, with the island
-/// centred, reusing `recycled`'s memory. A fixed frame during a morph spares
-/// the window from being resized on every frame.
-pub fn render_into(m: &Island, text: &mut Text, scale: f32, min: (f32, f32), recycled: Option<Pixmap>) -> Frame {
+fn frame_box(m: &Island, min: (f32, f32)) -> (f32, f32) {
+    let (w, h) = frame_size(m, m.shape.w.value.max(20.0), m.shape.h.value.max(8.0));
+    (w.max(min.0), h.max(min.1))
+}
+
+/// Pixels the next frame needs when it must be at least `min` (logical).
+pub fn buffer_size(m: &Island, scale: f32, min: (f32, f32)) -> (u32, u32) {
+    let (w, h) = frame_box(m, min);
+    (((w * scale).ceil() as u32).max(1), ((h * scale).ceil() as u32).max(1))
+}
+
+/// Draws the island centred in `pm`, an empty buffer of `buffer_size`. While
+/// the shape moves the host passes one fixed `min`, which spares the window
+/// from being resized on every frame.
+pub fn draw(m: &Island, text: &mut Text, scale: f32, min: (f32, f32), mut pm: PixmapMut) -> Frame {
     let w = m.shape.w.value.max(20.0);
     let h = m.shape.h.value.max(8.0);
     let notch = m.cfg.shape == Shape::Notch;
     let top = if notch { 0.0 } else { 8.0 };
-    let (fw0, fh0) = frame_size(m, w, h);
-    let (fw, fh) = (fw0.max(min.0), fh0.max(min.1));
-    let pw = ((fw * scale).ceil() as u32).max(1);
-    let ph = ((fh * scale).ceil() as u32).max(1);
-    let mut pm = match recycled {
-        Some(old) => {
-            let mut data = old.take();
-            data.clear();
-            data.resize((pw * ph * 4) as usize, 0);
-            Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(pw, ph).unwrap()).unwrap()
-        }
-        None => Pixmap::new(pw, ph).unwrap(),
-    };
+    let (fw0, _) = frame_size(m, w, h);
+    let (fw, _) = frame_box(m, min);
     let mut hits = Vec::new();
     let x = SHADOW_PAD + ((fw - fw0) / 2.0 * scale).round() / scale;
     let body = Hit { x, y: top, w, h };
-    {
-        let mut c = Canvas::new(&mut pm, scale, text);
-        let r = m.shape.r.value;
-        c.shadow(x, top, w, h, r.min(h / 2.0), 18.0, if m.expanded { 1.2 } else { 0.8 });
-        draw_body(&mut c, x, top, w, h, r, notch);
-        let alpha = m.shape.content.value.clamp(0.0, 1.0);
-        let mut ui = Ui { c: &mut c, hits: &mut hits, hover: m.hover };
-        if alpha > 0.02 {
-            if m.expanded {
-                panels::draw(&mut ui, m, x, top, w, h, alpha);
-            } else {
-                draw_compact(&mut ui, m, x, top, w, h, alpha);
-            }
-        }
-        draw_breath(ui.c, m, x, top, w, h);
-        if !m.expanded {
-            ui.hit(x, top, w, h, Action::Expand);
-            // Compact content hits must win over the generic expand hit.
-            let expand = ui.hits.pop().unwrap();
-            ui.hits.insert(0, expand);
-        }
+    let alpha = m.shape.content.value.clamp(0.0, 1.0);
+    // Tall bodies fade from lit ink to near-black; the small pill stays flat.
+    let tall = ((h - 50.0) / 90.0).clamp(0.0, 1.0);
+    let mut lit = mix(INK_COMPACT, INK_TOP, tall);
+    if !m.expanded && m.hover.is_some() {
+        // The closed island answers the mouse: it can be opened.
+        lit = mix(lit, (120, 128, 142, 255), 0.16);
     }
-    Frame { pm, hits, body, scale }
-}
-
-fn draw_body(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, notch: bool) {
-    let s = c.s;
-    let mut pb = PathBuilder::new();
-    squircle(&mut pb, x, y, w, h, r, notch);
-    let Some(path) = pb.finish() else { return };
-    // Opaque ink fill (fast), then a soft lift of light at the top made of a
-    // few stacked translucent bands, instead of a full-height gradient shader.
-    let mut paint = tiny_skia::Paint::default();
-    paint.anti_alias = true;
-    paint.set_color_rgba8(INK_BOTTOM.0 + 5, INK_BOTTOM.1 + 5, INK_BOTTOM.2 + 6, 255);
-    let t = tiny_skia::Transform::from_scale(s, s);
-    c.pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, t, None);
-    // Light lifts the top of the ink: the top corner zone is filled flat with
-    // the top colour (its own corners match the body), and the rows below it,
-    // which are full width, get a gradient as a plain rectangle. Both are
-    // opaque and cover a small part of the body, so this stays cheap.
-    let lift = (h * 0.6).clamp(12.0, 130.0);
-    let zone = (2.6 * r).min(lift);
-    let mut pb = PathBuilder::new();
-    squircle(&mut pb, x, y, w, zone.max(2.0 * r.min(h / 2.0)).min(h), r, notch);
-    if let Some(top) = pb.finish() {
-        let mut p = tiny_skia::Paint::default();
-        p.anti_alias = true;
-        p.set_color_rgba8(INK_TOP.0, INK_TOP.1, INK_TOP.2, 255);
-        c.pm.fill_path(&top, &p, tiny_skia::FillRule::Winding, t, None);
+    let mut lift = (h * 0.6).clamp(12.0, 170.0);
+    if m.expanded && m.tab == Tab::Music && m.media.available {
+        // The album's colour washes down behind the player.
+        lit = mix(lit, m.media.accent(), 0.24 * alpha);
+        lift += (h * 0.9 - lift) * alpha;
     }
-    let gy = y + (1.3 * r).min(h / 2.0);
-    if lift > gy - y + 2.0 {
-        let stops = vec![
-            tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(INK_TOP.0, INK_TOP.1, INK_TOP.2, 255)),
-            tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(INK_BOTTOM.0 + 5, INK_BOTTOM.1 + 5, INK_BOTTOM.2 + 6, 255)),
-        ];
-        if let (Some(sh), Some(rect)) = (
-            tiny_skia::LinearGradient::new(tiny_skia::Point::from_xy(0.0, gy.max(y + zone * 0.5)), tiny_skia::Point::from_xy(0.0, y + lift), stops, tiny_skia::SpreadMode::Pad, tiny_skia::Transform::identity()),
-            tiny_skia::Rect::from_xywh(x, gy, w, y + lift - gy),
-        ) {
-            let mut p = tiny_skia::Paint::default();
-            p.shader = sh;
-            c.pm.fill_rect(rect, &p, t, None);
+    draw_body(&mut pm, scale, &Body {
+        x,
+        y: top,
+        w,
+        h,
+        r: m.shape.r.value,
+        notch,
+        top: lit,
+        bottom: mix(INK_COMPACT, INK_BOTTOM, tall),
+        lift,
+        shadow: if m.expanded { 1.25 } else { 0.9 },
+        spread: 20.0,
+    });
+    let mut c = Canvas::new(pm, scale, text);
+    let mut ui = Ui { c: &mut c, hits: &mut hits, hover: m.hover, pressed: m.pressed };
+    if alpha > 0.02 {
+        if m.expanded {
+            panels::draw(&mut ui, m, x, top, w, h, alpha);
+        } else {
+            draw_compact(&mut ui, m, x, top, w, h, alpha);
         }
     }
-    // Hairline rim: brighter at the top edge, like light catching glass.
-    let mut rim = tiny_skia::Paint::default();
-    rim.anti_alias = true;
-    rim.set_color_rgba8(255, 255, 255, 16);
-    let st = tiny_skia::Stroke { width: 1.0 / s.max(1.0), ..Default::default() };
-    c.pm.stroke_path(&path, &rim, &st, t, None);
-    if !notch && h > 20.0 {
-        c.line(&[(x + r * 0.9, y + 0.8), (x + w - r * 0.9, y + 0.8)], 0.9, (255, 255, 255, 22));
+    draw_breath(ui.c, m, x, top, w, h);
+    if !m.expanded {
+        // Compact content hits must win over the generic expand hit.
+        ui.hits.insert(0, (body, Action::Expand));
+    } else if let Some((h, _)) = m.focus_at.and_then(|i| hits.get(i)) {
+        // Keyboard focus.
+        c.stroke_rect(h.x - 2.0, h.y - 2.0, h.w + 4.0, h.h + 4.0, 12.0_f32.min(h.h / 2.0 + 2.0), 2.0, MINT);
     }
+    Frame { hits, body }
 }
 
 /// The breath line: a soft glow along the bottom edge. It shows progress for
@@ -332,7 +277,7 @@ fn draw_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: 
             ui.c.text(short, x + 38.0, cy, 70.0, 12.0, Weight::Semibold, a(TEXT_2), Align::Left);
             let label = match (m.cfg.pulse_masked, low) {
                 (true, _) => "••".to_string(),
-                (_, Some(w)) => format!("{} {}%", w.label, w.left),
+                (_, Some(w)) => format!("{} {}%", crate::pulse::window_name(&w.label, en), w.left),
                 _ => "—".into(),
             };
             ui.c.text(&label, x, cy, w - 16.0, 14.0, Weight::Heavy, a(col), Align::Right);
@@ -392,7 +337,7 @@ fn draw_media_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, a
     }
     let tx = x + 44.0;
     let tw = w - 44.0 - 44.0;
-    let lyric = m.current_lyric();
+    let lyric = m.sung_line();
     if let Some(i) = lyric {
         let line = &m.lyrics.lines[i].text;
         let shown = if crate::lyrics::is_instrumental(line) { "♪".to_string() } else { line.clone() };

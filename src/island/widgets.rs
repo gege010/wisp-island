@@ -10,6 +10,7 @@ pub struct Ui<'a, 'b> {
     pub c: &'a mut Canvas<'b>,
     pub hits: &'a mut Vec<(Hit, Action)>,
     pub hover: Option<(f32, f32)>,
+    pub pressed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,11 @@ impl Ui<'_, '_> {
         self.hover.is_some_and(|p| rect_contains(x, y, w, h, p))
     }
 
+    /// Where to draw a control: it gives way a little while it is pressed.
+    fn give(&self, x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        if self.pressed && self.hovered(x, y, w, h) { (x + 1.0, y + 1.0, w - 2.0, h - 2.0) } else { (x, y, w, h) }
+    }
+
     pub fn button(&mut self, x: f32, y: f32, w: f32, h: f32, label: &str, style: Style, a: Action) {
         let hov = self.hovered(x, y, w, h);
         let (bg, fg) = match style {
@@ -39,7 +45,8 @@ impl Ui<'_, '_> {
             Style::Ghost => (if hov { SURFACE } else { (0, 0, 0, 0) }, TEXT_2),
             Style::Danger => (if hov { (255, 92, 82, 40) } else { (255, 92, 82, 24) }, (255, 140, 130, 255)),
         };
-        self.c.rect(x, y, w, h, h * 0.42, bg);
+        let (gx, gy, gw, gh) = self.give(x, y, w, h);
+        self.c.rect(gx, gy, gw, gh, h * 0.42, bg);
         self.c.text(label, x + 6.0, y + h / 2.0, w - 12.0, 12.5, Weight::Semibold, fg, Align::Center);
         self.hit(x, y, w, h, a);
     }
@@ -47,13 +54,14 @@ impl Ui<'_, '_> {
     pub fn icon_button(&mut self, x: f32, y: f32, d: f32, icon: Icon, style: Style, a: Action) {
         let hov = self.hovered(x, y, d, d);
         let (bg, fg) = match style {
-            Style::Primary => (WHITE, (12, 14, 16, 255)),
+            Style::Primary => (if hov { (235, 255, 248, 255) } else { WHITE }, (12, 14, 16, 255)),
             Style::Accent => (with_alpha(MINT, if hov { 0.3 } else { 0.2 }), MINT),
             Style::Quiet => (if hov { SURFACE_HI } else { SURFACE }, TEXT),
             Style::Ghost => (if hov { SURFACE } else { (0, 0, 0, 0) }, if hov { TEXT } else { TEXT_2 }),
             Style::Danger => ((255, 92, 82, 30), RED),
         };
-        self.c.rect(x, y, d, d, d * 0.36, bg);
+        let (gx, gy, gw, gh) = self.give(x, y, d, d);
+        self.c.rect(gx, gy, gw, gh, d * 0.36, bg);
         icons::draw(self.c, icon, x + d / 2.0, y + d / 2.0, d * 0.46, fg);
         self.hit(x, y, d, d, a);
     }
@@ -79,7 +87,8 @@ impl Ui<'_, '_> {
             if *on {
                 self.c.rect(sx, y + 2.0, sw, h - 4.0, (h - 4.0) * 0.42, (255, 255, 255, 40));
             }
-            self.c.text(label, sx, y + h / 2.0, sw, 12.0, if *on { Weight::Semibold } else { Weight::Medium }, if *on { TEXT } else { TEXT_2 }, Align::Center);
+            let hov = self.hovered(sx, y, sw, h);
+            self.c.text(label, sx, y + h / 2.0, sw, 12.0, if *on { Weight::Semibold } else { Weight::Medium }, if *on || hov { TEXT } else { TEXT_2 }, Align::Center);
             self.hit(sx, y, sw, h, a.clone());
         }
     }

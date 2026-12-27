@@ -1,11 +1,12 @@
 //! Getting tiny-skia pixmaps onto the screen.
 
-use tiny_skia::Pixmap;
+use tiny_skia::{Pixmap, PixmapMut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// A reusable 32-bit DIB for per-pixel-alpha layered windows.
+/// The bitmap behind a per-pixel-alpha layered window. Frames are drawn right
+/// into its pixels, so there is no second buffer and nothing to copy.
 pub struct Layered {
     dc: HDC,
     bmp: HBITMAP,
@@ -20,16 +21,25 @@ impl Layered {
         Self { dc: std::ptr::null_mut(), bmp: std::ptr::null_mut(), old: std::ptr::null_mut(), bits: std::ptr::null_mut(), w: 0, h: 0 }
     }
 
-    fn ensure(&mut self, w: i32, h: i32, shrink: bool) -> bool {
-        let fits = w <= self.w && h <= self.h && !self.bits.is_null();
-        // Give memory back once the island is small again.
-        let oversized = shrink && (self.w as i64 * self.h as i64) > 3 * (((w + 63) & !63) as i64 * ((h + 31) & !31) as i64);
-        if fits && !oversized {
-            return true;
+    /// An empty frame of exactly this size. The bitmap is replaced only when
+    /// the size changes, so a small island never keeps a large one.
+    pub fn frame(&mut self, w: u32, h: u32) -> Option<PixmapMut<'_>> {
+        if (w as i32, h as i32) != (self.w, self.h) || self.bits.is_null() {
+            self.release();
+            if !self.create(w as i32, h as i32) {
+                self.release();
+                return None;
+            }
         }
-        self.release();
-        // Grow in steps so the morph animation does not reallocate every frame.
-        let (w, h) = ((w + 63) & !63, (h + 31) & !31);
+        let data = unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, w as usize * h as usize * 4)
+        };
+        data.fill(0);
+        PixmapMut::from_bytes(data, w, h)
+    }
+
+    fn create(&mut self, w: i32, h: i32) -> bool {
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
             self.dc = CreateCompatibleDC(screen);
@@ -57,42 +67,28 @@ impl Layered {
     fn release(&mut self) {
         unsafe {
             if !self.dc.is_null() {
-                SelectObject(self.dc, self.old);
-                DeleteObject(self.bmp as HGDIOBJ);
+                if !self.bmp.is_null() {
+                    SelectObject(self.dc, self.old);
+                    DeleteObject(self.bmp as HGDIOBJ);
+                }
                 DeleteDC(self.dc);
             }
         }
         self.dc = std::ptr::null_mut();
+        self.bmp = std::ptr::null_mut();
         self.bits = std::ptr::null_mut();
         self.w = 0;
         self.h = 0;
     }
 
-    pub fn present(&mut self, hwnd: HWND, pm: &Pixmap, x: i32, y: i32, shrink: bool) {
-        let (w, h) = (pm.width() as i32, pm.height() as i32);
-        if !self.ensure(w, h, shrink) {
+    /// Shows the frame drawn last.
+    pub fn present(&self, hwnd: HWND, x: i32, y: i32) {
+        if self.bits.is_null() {
             return;
         }
         unsafe {
-            let src = pm.data();
-            let stride = self.w as usize * 4;
-            for row in 0..h as usize {
-                let d = self.bits.add(row * stride);
-                let s = &src[row * w as usize * 4..(row + 1) * w as usize * 4];
-                for (i, px) in s.chunks_exact(4).enumerate() {
-                    *d.add(i * 4) = px[2];
-                    *d.add(i * 4 + 1) = px[1];
-                    *d.add(i * 4 + 2) = px[0];
-                    *d.add(i * 4 + 3) = px[3];
-                }
-                // Clear any stale columns to the right of this frame.
-                std::ptr::write_bytes(d.add(w as usize * 4), 0, stride - w as usize * 4);
-            }
-            for row in h as usize..self.h as usize {
-                std::ptr::write_bytes(self.bits.add(row * stride), 0, stride);
-            }
             let dst = POINT { x, y };
-            let size = SIZE { cx: w, cy: h };
+            let size = SIZE { cx: self.w, cy: self.h };
             let origin = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             UpdateLayeredWindow(hwnd, std::ptr::null_mut(), &dst, &size, self.dc, &origin, 0, &blend, ULW_ALPHA);
@@ -107,12 +103,8 @@ impl Drop for Layered {
 }
 
 /// Paints an opaque pixmap into a normal window's client area.
-pub fn blit(hdc: HDC, mut pm: Pixmap) {
+pub fn blit(hdc: HDC, pm: &Pixmap) {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
-    // Swap to BGRA in place instead of copying the whole window.
-    for px in pm.data_mut().chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
     let bgra = pm.data();
     unsafe {
         let mut bi: BITMAPINFO = std::mem::zeroed();

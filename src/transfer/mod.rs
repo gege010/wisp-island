@@ -151,15 +151,16 @@ impl Shelf {
         item
     }
 
-    /// Removes an entry. Files received from the phone are deleted from the
-    /// inbox folder too; files shared from the PC are only unlisted.
+    /// Removes an entry. Files received from the phone go to the
+    /// Recycle Bin too; files shared from the PC are only unlisted.
     pub fn remove(&mut self, id: &str) -> bool {
         let Some(pos) = self.items.iter().position(|i| i.id == id) else { return false };
         let it = self.items.remove(pos);
         if it.from_phone {
             if let Some(p) = &it.path {
                 if p.starts_with(self.dir.join("received")) {
-                    let _ = std::fs::remove_file(p);
+                    #[cfg(windows)]
+                    crate::platform::util::recycle(p);
                 }
             }
         }

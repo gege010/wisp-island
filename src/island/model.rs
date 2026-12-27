@@ -25,12 +25,39 @@ pub struct Media {
     pub art: Option<Picture>,
     pub accent: Option<Color>,
     pub can_seek: bool,
+    /// When playback stopped; a paused song leaves the closed island after a while.
+    pub paused_at: f64,
+    /// Until then a position just chosen by the person beats what the player
+    /// reports, because players answer a jump with a delay.
+    pub hold_until: f64,
 }
+
+/// How long a paused song stays in the closed island, in seconds.
+pub const PAUSED_FOR: f64 = 30.0;
 
 impl Media {
     pub fn position_now(&self, now: f64) -> f64 {
         let p = if self.playing { self.position + (now - self.read_at) } else { self.position };
         if self.duration > 0.0 { p.clamp(0.0, self.duration) } else { p.max(0.0) }
+    }
+    /// Takes a position the player reported. Small differences come from the
+    /// player's coarse clock and would make the bar and lyrics jump, so they
+    /// are ignored.
+    pub fn sync_position(&mut self, reported: f64, now: f64, force: bool) {
+        let off = (self.position_now(now) - reported).abs();
+        if !force && (off < 0.4 || now < self.hold_until) {
+            return;
+        }
+        self.position = reported;
+        self.read_at = now;
+    }
+    pub fn set_playing(&mut self, on: bool, now: f64) {
+        if self.playing != on {
+            self.position = self.position_now(now);
+            self.read_at = now;
+            self.playing = on;
+            self.paused_at = now;
+        }
     }
     pub fn accent(&self) -> Color {
         self.accent.unwrap_or(theme::MINT)
@@ -89,6 +116,8 @@ pub struct Toast {
     pub title: String,
     pub body: String,
     pub until: f64,
+    /// The section a click leads to.
+    pub go: Option<Tab>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +133,8 @@ pub struct Notice {
     pub kind: ToastKind,
     pub title: String,
     pub body: String,
+    /// The section a click leads to.
+    pub go: Option<Tab>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -200,8 +231,6 @@ pub enum Tab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
-    Shape,
-    Language,
     Lyrics,
     Translate,
     ClockDate,
@@ -217,6 +246,12 @@ pub enum Setting {
     Weather,
     SysPill,
     CodexAuto,
+    ClaudeAuto,
+    AgentDone,
+    OnlineCovers,
+    Clock24,
+    UpdateCheck,
+    ReduceMotion,
 }
 
 /// Something the user clicked.
@@ -229,6 +264,9 @@ pub enum Action {
     Next,
     Prev,
     Seek(f32),
+    /// The song's position bar; the host turns a press or drag into `Seek`.
+    Scrub,
+    SeekBy(f64),
     OffsetLyrics(f64),
     ToggleTranslate,
     NextCandidate,
@@ -240,6 +278,9 @@ pub enum Action {
     PulseWatch,
     PulseSync,
     Toggle(Setting),
+    /// English when true, Indonesian when false.
+    Language(bool),
+    Shape(Shape),
     TransferToggle,
     TransferOpenFile(String),
     TransferRemove(String),
@@ -255,6 +296,7 @@ pub enum Action {
     Sleep,
     VoiceToggle,
     OpenSettings,
+    AgentSettings,
     OpenFolder,
     Quit,
     TourNext,
@@ -262,9 +304,12 @@ pub enum Action {
     #[allow(dead_code)]
     DismissToast,
     WaterAdd,
+    WaterSet(u8),
     TodoToggle(u64),
     TodoEdit,
     CityNext,
+    /// The settings page with the update button.
+    About,
 }
 
 /// Work the host performs for the model.
@@ -292,6 +337,8 @@ pub enum Effect {
     Sleep,
     Voice,
     OpenSettings,
+    AgentSettings,
+    About,
     OpenDataFolder,
     ApplyAutostart(bool),
     Reposition,
@@ -335,7 +382,10 @@ pub struct Shapes {
 
 pub struct Island {
     pub cfg: Settings,
+    /// The clock the host keeps current, also between frames.
     pub now: f64,
+    /// When the animations last moved.
+    stepped: f64,
     pub clock: String,
     pub date: String,
     pub media: Media,
@@ -357,15 +407,28 @@ pub struct Island {
     pub transfer: TransferView,
     pub pulse: [Snapshot; 3],
     pub pulse_source: usize,
-    pub pulse_note: String,
-    pub pulse_syncing: bool,
+    /// The person chose a source, so Wisp no longer picks one.
+    pub pulse_picked: bool,
+    /// Why the last read failed, per source.
+    pub pulse_note: [String; 3],
+    pub pulse_syncing: [bool; 3],
+    /// Open Codex and Claude Code sessions.
+    pub agents: Vec<crate::live::Session>,
     pub expanded: bool,
     pub tab: Tab,
     pub peek: bool,
     pub hidden_fullscreen: bool,
     pub hover: Option<(f32, f32)>,
-    #[allow(dead_code)]
+    /// The mouse button is down.
     pub pressed: bool,
+    /// The hit area chosen with the Tab key.
+    pub focus_at: Option<usize>,
+    /// Where the song position is being dragged to (0 to 1).
+    pub scrub: Option<f32>,
+    /// An action waiting for its second press, and until when.
+    pub sure: Option<(Action, f64)>,
+    /// First row shown in a list that is longer than its panel.
+    pub scroll: usize,
     pub tour: Option<u8>,
     pub update: Option<(String, String)>,
     pub autostart: bool,
@@ -390,6 +453,7 @@ impl Island {
         let mut s = Self {
             cfg,
             now: 0.0,
+            stepped: 0.0,
             clock: "--:--".into(),
             date: String::new(),
             media: Media::default(),
@@ -411,14 +475,20 @@ impl Island {
             transfer: TransferView::default(),
             pulse: Default::default(),
             pulse_source: 1,
-            pulse_note: String::new(),
-            pulse_syncing: false,
+            pulse_picked: false,
+            pulse_note: Default::default(),
+            pulse_syncing: [false; 3],
+            agents: Vec::new(),
             expanded: false,
             tab: Tab::Music,
             peek: false,
             hidden_fullscreen: false,
             hover: None,
             pressed: false,
+            focus_at: None,
+            scrub: None,
+            sure: None,
+            scroll: 0,
             tour,
             update: None,
             autostart: false,
@@ -477,7 +547,8 @@ impl Island {
         if self.peek {
             return Compact::Peek;
         }
-        if self.media.available && (self.media.playing || !self.media.title.is_empty()) {
+        let m = &self.media;
+        if m.available && (m.playing || !m.title.is_empty() && self.now - m.paused_at < PAUSED_FOR) {
             return Compact::Media;
         }
         if let Some(w) = self.cfg.pulse_watch {
@@ -495,15 +566,21 @@ impl Island {
         crate::lyrics::line_at(&self.lyrics.lines, self.media.position_now(self.now) + self.lyrics.offset)
     }
 
+    /// The line for the closed island. In an instrumental part there is none,
+    /// and the song's name says more than a lone note.
+    pub fn sung_line(&self) -> Option<usize> {
+        self.current_lyric().filter(|&i| self.lyrics.lines[i].text.chars().any(char::is_alphanumeric))
+    }
+
     pub fn target_size(&self) -> (f32, f32, f32) {
         if self.expanded {
             let h = match self.tab {
-                Tab::Music => 280.0,
-                Tab::Today => 420.0,
+                Tab::Music => 304.0,
+                Tab::Today => 414.0,
                 Tab::Inbox => 330.0,
                 Tab::Transfer => 352.0,
-                Tab::Focus => 280.0,
-                Tab::Agent => 372.0,
+                Tab::Focus => 304.0,
+                Tab::Agent => 396.0,
                 Tab::Controls => 340.0,
                 Tab::Settings => 486.0,
             };
@@ -513,7 +590,7 @@ impl Island {
             Compact::Idle => (if self.cfg.clock_date { 176.0 } else { 124.0 } + if self.cfg.sys_pill { 112.0 } else { 0.0 }, 34.0),
             Compact::Peek => (if self.media.playing { 86.0 } else { 64.0 }, 12.0),
             Compact::Media => {
-                if self.current_lyric().is_some() {
+                if self.sung_line().is_some() {
                     (360.0, if self.cfg.translate && !self.lyrics.translated.is_empty() { 48.0 } else { 36.0 })
                 } else {
                     (300.0, 36.0)
@@ -532,7 +609,10 @@ impl Island {
 
     /// Advances animation; returns true while anything is moving.
     pub fn tick(&mut self, now: f64) -> bool {
-        let dt = (now - self.now).clamp(0.0, 0.05) as f32;
+        // After a rest the first step is a short one, so motion starts smoothly.
+        let gap = now - self.stepped;
+        let dt = if gap > 0.12 { 1.0 / 120.0 } else { gap.clamp(0.0, 0.05) as f32 };
+        self.stepped = now;
         self.now = now;
         if let Some(t) = &self.toast {
             if t.until <= now {
@@ -554,7 +634,7 @@ impl Island {
         let lyric = self.current_lyric();
         if lyric != self.last_lyric {
             self.last_lyric = lyric;
-            self.lyric_anim.snap(0.0);
+            self.lyric_anim.snap(if self.music_shown() { 0.0 } else { 1.0 });
             self.lyric_anim.set(1.0);
         }
         let (w, h, r) = self.target_size();
@@ -572,45 +652,81 @@ impl Island {
         for s in [&mut self.shape.w, &mut self.shape.h, &mut self.shape.r, &mut self.shape.content, &mut self.lyric_anim] {
             moving |= s.step(dt * motion);
         }
-        if self.media.playing || matches!(self.voice, Voice::Listening { .. }) {
+        if self.media.playing || self.ambient() {
             self.eq_phase = (self.eq_phase + dt * 6.0) % (std::f32::consts::TAU * 8.0);
         }
         moving
     }
 
-    /// Whether the host must keep drawing frames without new events.
+    /// The music view is on screen, open or closed.
+    fn music_shown(&self) -> bool {
+        if self.expanded { self.tab == Tab::Music } else { self.compact() == Compact::Media }
+    }
+
     /// True while the island's shape is still moving (open, close, resize).
     pub fn morphing(&self) -> bool {
         !(self.shape.w.settled() && self.shape.h.settled() && self.shape.r.settled() && self.shape.content.settled() && self.lyric_anim.settled())
     }
 
-    pub fn animating(&self) -> bool {
-        !(self.shape.w.settled() && self.shape.h.settled() && self.shape.content.settled() && self.lyric_anim.settled())
-            || matches!(self.voice, Voice::Listening { .. } | Voice::Transcribing | Voice::Preparing(_))
-            || (self.media.playing && matches!(self.compact(), Compact::Media) && !self.expanded)
+    /// Something small keeps moving: music dots, a spinner, the voice level.
+    fn ambient(&self) -> bool {
+        if self.expanded {
+            return self.tab == Tab::Music && self.media.available && self.media.playing;
+        }
+        match self.compact() {
+            Compact::Media => self.media.playing,
+            Compact::Activity => self.activity.as_ref().is_some_and(|a| a.progress.is_none()),
+            Compact::Voice | Compact::Download => true,
+            _ => false,
+        }
     }
 
-    /// Seconds until the next scheduled change (clock, toast, timer), so the
-    /// host can sleep instead of polling.
-    pub fn next_wake(&self) -> f64 {
-        let mut next = 60.0 - (self.now % 60.0);
+    /// Whether the host must keep drawing frames without new events.
+    pub fn animating(&self) -> bool {
+        self.morphing() || self.ambient()
+    }
+
+    /// Seconds until the next scheduled change (toast, HUD, timer), so the
+    /// host can sleep instead of polling. A hidden island has less to wait for.
+    pub fn next_wake(&self, visible: bool) -> f64 {
+        let mut next = 60.0f64;
         if let Some(t) = &self.toast {
             next = next.min(t.until - self.now);
         }
-        if let Some((_, u)) = &self.hud {
+        for (_, u) in self.hud.iter().map(|h| ((), h.1)).chain(self.activity_done.iter().map(|d| ((), d.1))) {
+            next = next.min(u - self.now);
+        }
+        if let Some((_, u)) = &self.sure {
             next = next.min(u - self.now);
         }
         if self.focus.running {
-            next = next.min(1.0);
+            next = next.min(if visible { 1.0 } else { self.focus.ends_at - self.now });
         }
-        if self.media.playing && (self.expanded || self.current_lyric().is_some()) {
-            next = next.min(0.25);
+        if self.media.available && !self.media.playing {
+            let left = self.media.paused_at + PAUSED_FOR - self.now;
+            if left > 0.0 {
+                next = next.min(left + 0.01);
+            }
         }
         next.max(0.016)
     }
 
+    /// Shows the source that has numbers until the person picks one.
+    pub fn choose_source(&mut self) {
+        if !self.pulse_picked && self.pulse[self.pulse_source].is_empty() {
+            if let Some(i) = [1, 0, 2].into_iter().find(|&i| !self.pulse[i].is_empty()) {
+                self.pulse_source = i;
+            }
+        }
+    }
+
     pub fn push_toast(&mut self, kind: ToastKind, title: &str, body: &str) {
-        self.inbox.insert(0, Notice { at: crate::pulse::now(), kind, title: title.into(), body: body.into() });
+        self.push_toast_to(kind, title, body, (kind == ToastKind::File).then_some(Tab::Transfer));
+    }
+
+    /// A message that leads to a section when it is clicked.
+    pub fn push_toast_to(&mut self, kind: ToastKind, title: &str, body: &str, go: Option<Tab>) {
+        self.inbox.insert(0, Notice { at: crate::pulse::now(), kind, title: title.into(), body: body.into(), go });
         self.inbox.truncate(60);
         if !self.expanded || self.tab != Tab::Inbox {
             self.unread += 1;
@@ -618,7 +734,7 @@ impl Island {
         if !self.cfg.notifications {
             return;
         }
-        let t = Toast { kind, title: title.into(), body: body.into(), until: self.now + 3.6 };
+        let t = Toast { kind, title: title.into(), body: body.into(), until: self.now + 3.6, go };
         if self.toast.as_ref().is_some_and(|t| t.until > self.now) {
             if self.toasts.len() < 5 {
                 self.toasts.push_back(t);
@@ -657,7 +773,32 @@ impl Island {
         self.focus.total = mins as f64 * 60.0;
         self.focus.left = self.focus.total;
         self.focus.running = false;
-        self.push_toast(ToastKind::Done, &title, &body);
+        self.push_toast_to(ToastKind::Done, &title, &body, Some(Tab::Focus));
+    }
+
+    /// The person pressed this a moment ago and is asked to confirm.
+    pub fn is_sure(&self, a: &Action) -> bool {
+        self.sure.as_ref().is_some_and(|(b, until)| a == b && *until > self.now)
+    }
+
+    /// Rows of the open list and how many fit, for the mouse wheel.
+    pub fn list_len(&self) -> (usize, usize) {
+        match self.tab {
+            Tab::Inbox => (self.inbox.len(), 4),
+            Tab::Transfer if self.transfer.running => (self.transfer.items.len(), 3),
+            Tab::Today => (self.day.todos.len(), 3),
+            _ => (0, 0),
+        }
+    }
+
+    pub fn wheel(&mut self, up: bool) {
+        let (n, fit) = self.list_len();
+        self.scroll = if up { self.scroll.saturating_sub(1) } else { (self.scroll + 1).min(n.saturating_sub(fit)) };
+    }
+
+    /// The first row to draw; lists can shrink while they are scrolled.
+    pub fn first_row(&self, len: usize, fit: usize) -> usize {
+        self.scroll.min(len.saturating_sub(fit))
     }
 
     pub fn handle(&mut self, action: Action) -> Vec<Effect> {
@@ -665,6 +806,11 @@ impl Island {
         let mut fx = Vec::new();
         match action {
             Action::Expand => {
+                if self.compact() == Compact::Toast {
+                    // A click on a message opens what it is about.
+                    self.tab = self.toast.take().and_then(|t| t.go).unwrap_or(Tab::Inbox);
+                    self.scroll = 0;
+                }
                 self.expanded = true;
                 if self.tab == Tab::Inbox {
                     self.unread = 0;
@@ -673,15 +819,14 @@ impl Island {
             Action::Collapse => self.expanded = false,
             Action::Tab(t) => {
                 self.tab = t;
+                self.scroll = 0;
                 self.expanded = true;
                 if t == Tab::Inbox {
                     self.unread = 0;
                 }
             }
             Action::PlayPause => {
-                self.media.position = self.media.position_now(self.now);
-                self.media.read_at = self.now;
-                self.media.playing = !self.media.playing;
+                self.media.set_playing(!self.media.playing, self.now);
                 fx.push(Effect::MediaPlayPause);
             }
             Action::Next => fx.push(Effect::MediaNext),
@@ -691,7 +836,15 @@ impl Island {
                     let pos = self.media.duration * f.clamp(0.0, 1.0) as f64;
                     self.media.position = pos;
                     self.media.read_at = self.now;
+                    self.media.hold_until = self.now + 1.5;
                     fx.push(Effect::MediaSeek(pos));
+                }
+            }
+            Action::Scrub => {}
+            Action::SeekBy(d) => {
+                if self.media.duration > 0.0 {
+                    let to = (self.media.position_now(self.now) + d) / self.media.duration;
+                    return self.handle(Action::Seek(to as f32));
                 }
             }
             Action::OffsetLyrics(d) => {
@@ -737,7 +890,10 @@ impl Island {
                 self.set_focus_minutes(m);
                 fx.push(Effect::SaveSettings);
             }
-            Action::PulseSource(i) => self.pulse_source = i.min(2),
+            Action::PulseSource(i) => {
+                self.pulse_source = i.min(2);
+                self.pulse_picked = true;
+            }
             Action::PulseMask => {
                 self.cfg.pulse_masked = !self.cfg.pulse_masked;
                 fx.push(Effect::SaveSettings);
@@ -750,8 +906,6 @@ impl Island {
             Action::Toggle(s) => {
                 let c = &mut self.cfg;
                 match s {
-                    Setting::Shape => c.shape = if c.shape == Shape::Pill { Shape::Notch } else { Shape::Pill },
-                    Setting::Language => c.language = if c.language == "en" { "id".into() } else { "en".into() },
                     Setting::Lyrics => c.lyrics = !c.lyrics,
                     Setting::Translate => {
                         c.translate = !c.translate;
@@ -770,6 +924,12 @@ impl Island {
                     Setting::Weather => c.weather = !c.weather,
                     Setting::SysPill => c.sys_pill = !c.sys_pill,
                     Setting::CodexAuto => c.codex_auto = !c.codex_auto,
+                    Setting::ClaudeAuto => c.claude_auto = !c.claude_auto,
+                    Setting::AgentDone => c.agent_done = !c.agent_done,
+                    Setting::OnlineCovers => c.online_covers = !c.online_covers,
+                    Setting::Clock24 => c.clock_24h = !c.clock_24h,
+                    Setting::UpdateCheck => c.update_check = !c.update_check,
+                    Setting::ReduceMotion => c.reduce_motion = !c.reduce_motion,
                     Setting::Autostart => {
                         c.autostart = !c.autostart;
                         fx.push(Effect::ApplyAutostart(c.autostart));
@@ -788,9 +948,14 @@ impl Island {
                         fx.push(Effect::Reposition);
                     }
                 }
-                if matches!(s, Setting::Shape) {
-                    fx.push(Effect::Reposition);
-                }
+                fx.push(Effect::SaveSettings);
+            }
+            Action::Language(en) => {
+                self.cfg.language = if en { "en" } else { "id" }.into();
+                fx.push(Effect::SaveSettings);
+            }
+            Action::Shape(shape) => {
+                self.cfg.shape = shape;
                 fx.push(Effect::SaveSettings);
             }
             Action::TransferToggle => fx.push(Effect::Transfer(!self.transfer.running)),
@@ -816,9 +981,16 @@ impl Island {
             }
             Action::Screenshot => fx.push(Effect::Screenshot),
             Action::Lock => fx.push(Effect::Lock),
-            Action::Sleep => fx.push(Effect::Sleep),
+            // One slip of the mouse must not end the session: ask once more.
+            Action::Sleep | Action::Quit if !self.is_sure(&action) => self.sure = Some((action, self.now + 3.0)),
+            Action::Sleep => {
+                self.sure = None;
+                fx.push(Effect::Sleep);
+            }
+            Action::About => fx.push(Effect::About),
             Action::VoiceToggle => fx.push(Effect::Voice),
             Action::OpenSettings => fx.push(Effect::OpenSettings),
+            Action::AgentSettings => fx.push(Effect::AgentSettings),
             Action::OpenFolder => fx.push(Effect::OpenDataFolder),
             Action::Quit => fx.push(Effect::Quit),
             Action::TourNext => {
@@ -840,6 +1012,11 @@ impl Island {
                 if let Some(t) = &mut self.toast {
                     t.until = self.now;
                 }
+            }
+            Action::WaterSet(n) => {
+                // The last full glass empties again, for a slip of the mouse.
+                self.day.water = if self.day.water == n { n.saturating_sub(1) } else { n };
+                fx.push(Effect::Water);
             }
             Action::WaterAdd => {
                 self.day.water = (self.day.water + 1).min(self.cfg.water_goal.max(1) * 2);
@@ -875,7 +1052,7 @@ impl Island {
                 let title = self.activity.take().map(|a| a.title).unwrap_or_default();
                 let msg = message.unwrap_or_else(|| format!("{} {}", title, l(en, "finished", "selesai")).trim().to_string());
                 self.activity_done = Some((msg.clone(), self.now + 3.0));
-                self.inbox.insert(0, Notice { at: crate::pulse::now(), kind: ToastKind::Agent, title: "Agent".into(), body: msg });
+                self.inbox.insert(0, Notice { at: crate::pulse::now(), kind: ToastKind::Agent, title: "Agent".into(), body: msg, go: None });
             }
             C::Toast { title, body } => self.push_toast(ToastKind::Agent, &title, &body),
             C::Note { text, title } => {
@@ -958,6 +1135,102 @@ mod tests {
         let mons: Vec<String> = (0..4).map(|_| { i.handle(Action::Toggle(Setting::Monitor)); i.cfg.monitor.clone() }).collect();
         assert_eq!(mons, ["cursor", "1", "2", "primary"]);
         assert!(i.handle(Action::Toggle(Setting::Autostart)).contains(&Effect::ApplyAutostart(true)));
+    }
+
+    #[test]
+    fn toast_after_a_long_rest_is_shown() {
+        // The host keeps `now` current even when nothing was drawn for a while.
+        let mut i = island();
+        i.now = 160.0;
+        i.push_toast(ToastKind::Info, "Hi", "");
+        i.tick(160.02);
+        assert_eq!(i.compact(), Compact::Toast);
+    }
+
+    #[test]
+    fn paused_music_makes_room_for_the_clock() {
+        let mut i = island();
+        i.media.available = true;
+        i.media.title = "Song".into();
+        i.media.set_playing(true, 100.0);
+        assert!(i.animating());
+        i.media.set_playing(false, 110.0);
+        i.tick(120.0);
+        assert_eq!(i.compact(), Compact::Media);
+        assert!(i.next_wake(true) <= 20.02);
+        i.tick(141.0);
+        assert_eq!(i.compact(), Compact::Idle);
+    }
+
+    #[test]
+    fn lists_scroll_only_as_far_as_they_go() {
+        let mut i = island();
+        i.tab = Tab::Inbox;
+        i.inbox = (0..6).map(|_| Notice { at: 0, kind: ToastKind::Info, title: String::new(), body: String::new(), go: None }).collect();
+        (0..9).for_each(|_| i.wheel(false));
+        assert_eq!(i.scroll, 2);
+        i.inbox.truncate(4);
+        assert_eq!(i.first_row(4, 4), 0);
+        i.wheel(true);
+        assert_eq!(i.scroll, 1);
+    }
+
+    #[test]
+    fn a_message_leads_to_its_section() {
+        let mut i = island();
+        i.push_toast(ToastKind::File, "a", "");
+        i.handle(Action::Expand);
+        assert_eq!((i.tab, i.expanded, i.toast.is_none()), (Tab::Transfer, true, true));
+        i.expanded = false;
+        i.push_toast(ToastKind::Info, "b", "");
+        i.handle(Action::Expand);
+        assert_eq!((i.tab, i.unread), (Tab::Inbox, 0));
+    }
+
+    #[test]
+    fn sleep_and_quit_ask_once_more() {
+        let mut i = island();
+        assert!(i.handle(Action::Sleep).is_empty());
+        assert!(i.handle(Action::Quit).is_empty());
+        assert_eq!(i.handle(Action::Quit), vec![Effect::Quit]);
+        i.handle(Action::Sleep);
+        i.now += 5.0;
+        assert!(i.handle(Action::Sleep).is_empty());
+        assert_eq!(i.handle(Action::Sleep), vec![Effect::Sleep]);
+    }
+
+    #[test]
+    fn a_glass_can_be_taken_back() {
+        let mut i = island();
+        i.handle(Action::WaterSet(4));
+        assert_eq!(i.day.water, 4);
+        i.handle(Action::WaterSet(4));
+        assert_eq!(i.day.water, 3);
+    }
+
+    #[test]
+    fn small_clock_errors_do_not_move_the_song() {
+        let mut m = Media { duration: 200.0, ..Default::default() };
+        m.set_playing(true, 10.0);
+        m.sync_position(5.2, 15.0, false);
+        assert_eq!(m.position_now(15.0), 5.0);
+        m.sync_position(50.0, 15.0, false);
+        assert_eq!(m.position_now(16.0), 51.0);
+        m.hold_until = 20.0;
+        m.sync_position(5.0, 16.0, false);
+        assert_eq!(m.position_now(16.0), 51.0, "a jump the person made is kept");
+        m.sync_position(0.0, 16.0, true);
+        assert_eq!(m.position_now(16.0), 0.0, "a new song starts over");
+    }
+
+    #[test]
+    fn choosing_a_language_or_shape_twice_changes_nothing() {
+        let mut i = island();
+        i.handle(Action::Language(true));
+        i.handle(Action::Language(true));
+        i.handle(Action::Shape(Shape::Notch));
+        i.handle(Action::Shape(Shape::Notch));
+        assert!(i.en() && i.cfg.shape == Shape::Notch);
     }
 
     #[test]

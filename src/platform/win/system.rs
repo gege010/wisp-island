@@ -61,7 +61,6 @@ pub fn memory() -> Memory {
     }
 }
 
-/// Private memory of this process in MB (what Task Manager calls "Memory").
 /// Private bytes and working set of this process, in MB.
 pub fn memory_counters() -> (f32, f32) {
     unsafe {
@@ -76,16 +75,56 @@ pub fn memory_counters() -> (f32, f32) {
     }
 }
 
+/// Gives freed memory back to Windows, after something large was closed.
+pub fn trim_heap() {
+    use windows_sys::Win32::System::Memory::*;
+    unsafe {
+        // HEAP_OPTIMIZE_RESOURCES_INFORMATION: version 1, no flags.
+        let info: [u32; 2] = [1, 0];
+        HeapSetInformation(std::ptr::null_mut(), HeapOptimizeResources, &info as *const _ as *const _, std::mem::size_of_val(&info));
+        HeapCompact(GetProcessHeap(), 0);
+    }
+}
+
+/// Memory only this process uses, in MB: the number Task Manager shows.
 pub fn own_mb() -> f32 {
     unsafe {
-        let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
-        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        if GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb) != 0 {
-            c.PrivateUsage as f32 / (1024.0 * 1024.0)
-        } else {
-            0.0
+        let mut c: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb) != 0 && c.PrivateWorkingSetSize > 0 {
+            return c.PrivateWorkingSetSize as f32 / (1024.0 * 1024.0);
         }
+        // Older Windows 10 does not know that counter.
+        memory_counters().0
     }
+}
+
+/// Whether `pid` is a running coding agent (process numbers get reused).
+pub fn agent_alive(pid: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let running = GetExitCodeProcess(h, &mut code) != 0 && code == 259;
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let named = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0;
+        CloseHandle(h);
+        let path = String::from_utf16_lossy(&buf[..if named { n as usize } else { 0 }]).to_ascii_lowercase();
+        running && ["claude", "node", "bun"].iter().any(|k| path.contains(k))
+    }
+}
+
+/// Whether Windows apps are set to dark mode.
+pub fn apps_dark() -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let key = super::util::wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = super::util::wide("AppsUseLightTheme");
+    let (mut v, mut len) = (1u32, 4u32);
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut v as *mut u32 as *mut _, &mut len) };
+    r == 0 && v == 0
 }
 
 pub fn battery() -> Option<(u8, bool)> {

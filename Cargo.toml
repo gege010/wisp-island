@@ -1,6 +1,6 @@
 [package]
 name = "wisp"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "A light Dynamic Island for Windows with media, lyrics, phone transfer, voice typing and AI agent quota"
 license = "MIT"
@@ -70,15 +70,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
-# The renderer's inner loops need full optimisation; size matters less there.
-[profile.release.package.tiny-skia]
-opt-level = 3
-
-[profile.release.package.tiny-skia-path]
-opt-level = 3
-
+# Frames must finish well inside 6 ms (165 Hz), so speed wins over size here.
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true

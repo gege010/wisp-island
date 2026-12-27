@@ -111,6 +111,13 @@ fn norm(s: &str) -> String {
     s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+/// Whether a search result is the song that is playing.
+pub fn same_song(track: &str, by: &str, title: &str, artist: &str) -> bool {
+    let (ct, wt) = (norm(&clean_title(track)), norm(&clean_title(title)));
+    let (ca, wa) = (norm(by), norm(&clean_artist(artist)));
+    !ct.is_empty() && !wt.is_empty() && !ca.is_empty() && !wa.is_empty() && (ct == wt || wt.contains(&ct) && ct.len() >= 4) && (ca.contains(&wa) || wa.contains(&ca))
+}
+
 /// Higher is better. Synced lyrics, matching names and a close duration win.
 pub fn score(c: &Candidate, title: &str, artist: &str, duration: f64) -> f64 {
     let mut s = 0.0;
