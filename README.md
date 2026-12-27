@@ -1,104 +1,181 @@
-# Wisp
+<p align="center">
+  <img src="docs/hero.webp" width="100%" alt="Wisp at the top of a Windows desktop, changing from the clock to weather, lyrics, a download, an agent message and voice typing">
+</p>
 
-Island kecil di bagian atas layar Windows: musik dengan lirik, matahari terbit dan terbenam, jam dunia, to-do, kuota agent coding, transfer file ke HP, timer fokus, dan kontrol sistem. Satu file `wisp.exe` sekitar 2 MB tanpa runtime tambahan, bisa dipasang dengan `wisp-setup.exe` atau langsung dijalankan.
+<p align="center">
+  <a href="https://github.com/gege010/wisp-island/releases/latest"><img src="https://img.shields.io/github/v/release/gege010/wisp-island?label=release&color=6EF0C4&labelColor=1B1D22" alt="Latest release"></a>
+  <a href="https://github.com/gege010/wisp-island/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/gege010/wisp-island/build.yml?branch=main&label=build&labelColor=1B1D22" alt="Build status"></a>
+  <img src="https://img.shields.io/badge/Windows-x64-78A8FF?labelColor=1B1D22" alt="Windows x64">
+  <img src="https://img.shields.io/badge/Rust-2024-F4A07C?labelColor=1B1D22" alt="Rust 2024">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/gege010/wisp-island?color=B9A6FF&labelColor=1B1D22" alt="MIT license"></a>
+</p>
 
-![Island dalam keadaan ringkas](docs/island-ringkas.png)
+<p align="center">
+  Wisp sits at the top of your screen and shows the one thing that matters right now:<br>
+  the lyric being sung, the download coming in, the agent that just finished.<br>
+  When nothing is happening, it is a small window to the sky over your city.
+</p>
 
-## Fitur
+<p align="center">
+  <a href="https://github.com/gege010/wisp-island/releases/latest/download/wisp-setup.exe"><b>Download for Windows</b></a>
+  &nbsp;·&nbsp; <a href="#features">Features</a>
+  &nbsp;·&nbsp; <a href="#built-for-coding-agents">Agents</a>
+  &nbsp;·&nbsp; <a href="#light-by-design">Performance</a>
+  &nbsp;·&nbsp; <a href="#privacy">Privacy</a>
+</p>
 
-- **Musik**: judul, artis dan sampul dari aplikasi apa pun yang memakai kontrol media Windows (Spotify, browser, dan lainnya). Lirik tersinkron dari LRCLIB dengan NetEase sebagai cadangan, terjemahan baris per baris, geser waktu lirik 0,3 detik per lagu, dan bar posisi yang bisa ditarik. Kalau pemutar tidak membagikan gambar sampul, Wisp mencarinya di katalog iTunes (bisa dimatikan).
-- **Hari ini**: jalur matahari hari ini dengan jam terbit, terbenam, dan sisa siang untuk 24 kota di seluruh dunia (dihitung di komputer sendiri), jam dunia sampai 3 kota dengan selisih waktunya, cuaca dari Open-Meteo, hitungan gelas air dengan pengingat, pengingat istirahat mata, dan to-do dengan jam pengingat atau berulang tiap hari. To-do bisa ditambah dari jendela pengaturan, perintah `wisp todo`, atau agent lewat MCP.
-- **Agent otomatis**: Wisp mencari Claude Code, Codex, Gemini CLI, Cursor, dan Claude Desktop di PC-mu. Di Pengaturan > AI Agent ada dua hal yang terpisah: apa yang *tampil di island* (kuota, status kerja, kabar selesai per agent), dan agent mana yang *boleh memakai Wisp* (mengirim file, catatan, dan banner lewat MCP). Perubahan dijelaskan dulu, file konfigurasi dicadangkan (`.wisp-backup`), dan mematikan sakelarnya membatalkan semuanya. Wisp tidak pernah membaca file login.
-- **Agent Pulse**: sisa kuota Claude Code dan Codex muncul sendiri, tanpa pengaturan. Claude Code dibaca lewat perintah `/usage` miliknya (tidak memakai kuota) atau status line, Codex dari catatan sesinya atau `codex.exe`. Terlihat juga sesi mana yang sedang bekerja, dengan banner berlogo agent-nya saat ia selesai dan peringatan saat kuota di bawah batas yang kamu pilih.
-- **MCP untuk agent**: 8 alat (kirim file, kirim catatan, aktivitas live dengan progress, banner, tambah to-do, lapor kuota, baca kuota).
-- **Transfer HP**: pindai QR, lalu kirim file dan catatan dua arah lewat Wi-Fi yang sama. Tanpa Wi-Fi, tombol Hotspot membuat jaringan sendiri dari PC. Server hanya menerima tautan dengan kunci acak dan berhenti saat dimatikan.
-- **Timer fokus**: 15, 25, 45 atau 50 menit dengan istirahat otomatis.
-- **Sistem**: CPU, RAM, ping, baterai, pilih output suara, mute mikrofon, tangkapan layar, kunci, tidur. CPU dan RAM juga bisa tampil di samping jam.
-- **HUD**: volume, kecerahan, pengisian baterai dan perangkat audio baru tampil di island.
-- **Unduhan**: saat browser mengunduh ke folder Downloads, nama, ukuran, dan kecepatannya tampil langsung. Setelah selesai muncul kabar; klik untuk membuka letak filenya.
-- **Privasi**: titik saat mikrofon atau kamera dipakai.
-- **Ketik suara** (opsional, pintasan bisa dipilih, bawaan Alt+Shift+Space): tekan, bicara, dan berhenti; Wisp mengubahnya jadi teks di komputer sendiri dengan whisper.cpp lalu mengetiknya ke jendela yang sedang kamu pakai. Esc membatalkan. Kalau tidak bisa diketik, teksnya disalin.
-- **Tampilan diam**: jendela kecil ke langit kotamu. Matahari atau bulan berada di posisi sebenarnya, warnanya mengikuti jam, dan awan atau hujan mengikuti cuaca. Arahkan mouse untuk tanggal, cuaca, dan apa yang berikutnya.
-- **Update**: cek rilis GitHub (bisa dimatikan), lalu pasang versi baru dengan satu tombol di Tentang. Tidak ada yang dipasang tanpa kamu menekan tombol itu.
-- **Tampilan**: jendela pengaturan terang atau gelap mengikuti Windows, bentuk pill atau notch, layar utama, layar kursor atau layar tertentu, mengecil saat jendela dimaksimalkan, sembunyi saat fullscreen, bahasa Indonesia dan Inggris, tur singkat di awal.
+<p align="center"><b>One 2 MB file. About 5 MB of memory. No runtime, no account, no telemetry.</b></p>
 
-![Panel island](docs/island-terbuka.png)
+## It knows what time it is
 
-![Jendela pengaturan](docs/jendela-pengaturan.png)
+![The resting island at sunrise, in the morning, in the rain, at sunset and at night](docs/day.png)
 
-Screenshot di atas dirender dari kode ini dengan data contoh (lagu, lirik, angka) yang dikarang.
+The sun and moon stand where they really are over the city you choose. The light follows the hour, and clouds, rain and snow follow the weather. Rest the mouse on it for the date, the temperature and what comes next.
 
-## Unduh
+## Features
 
-Ambil dari halaman [Releases](https://github.com/gege010/wisp-island/releases/latest):
+![The music, Agent Pulse, Today and phone transfer panels](docs/panels.png)
 
-- **wisp-setup.exe**: pemasang untuk akunmu, tanpa izin admin. Wisp masuk ke Start Menu dan ke Pengaturan > Aplikasi (untuk menghapusnya), dengan pilihan mulai bersama Windows. Jalankan lagi untuk memperbarui, walaupun Wisp sedang berjalan.
-- **wisp.exe**: versi portabel, langsung jalan dari folder mana saja.
+| Feature | What you get |
+|---|---|
+| **Music** | Covers and synced lyrics for any player that uses Windows media controls. Translate line by line, nudge the timing per song, drag to seek. |
+| **Downloads** | Name, size and speed while your browser downloads to the Downloads folder. Click the finished message to find the file. |
+| **Today** | Daylight left, weather, up to 3 world clocks from 24 cities, to-dos with reminders, and a water counter. |
+| **Voice typing** | Press a shortcut, talk, and the text is typed into the window you are using. Speech is recognised on your PC with whisper.cpp. |
+| **Phone transfer** | Scan a QR code to send files and notes both ways over Wi-Fi. Nothing to install on the phone. No Wi-Fi? Wisp can start a hotspot. |
+| **Focus timer** | 15, 25, 45 or 50 minutes, with breaks that start by themselves. |
+| **System** | CPU, memory, ping and battery. Switch sound output, mute the mic, take a screenshot, lock or sleep. |
+| **HUD and privacy** | Volume, brightness, charging and new audio devices, plus a dot whenever an app uses the microphone or camera. |
 
-Keduanya file yang sama, sekitar 2 MB. Pengaturan dan file yang diterima disimpan di `%LOCALAPPDATA%\Wisp` dan tidak ikut terhapus saat Wisp dihapus. Tombol Update di Tentang bekerja untuk kedua cara.
+## Built for coding agents
 
-## Pemakaian
+**Agent Pulse** shows how much Claude Code and Codex quota is left, which session is working, and a banner with the agent's logo when it is done. It needs no setup.
+
+Agents can use Wisp too. Allow Claude Code, Codex, Gemini CLI, Cursor or Claude Desktop in **Settings → AI Agent**, and they get 8 MCP tools:
+
+| Tool | What it does |
+|---|---|
+| `wisp_set_activity` / `wisp_clear_activity` | Show live progress, such as a build at 62% |
+| `wisp_toast` | Show a short banner |
+| `wisp_drop_file` / `wisp_send_note` | Put a file or note on the shelf for your phone |
+| `wisp_add_todo` | Add a to-do, with a time or repeating daily |
+| `wisp_report_usage` / `wisp_read_usage` | Report or read remaining quota |
+
+Then just ask: *"Build the release, show the progress in Wisp, and send the APK to my phone."*
+
+Wisp explains each change before making it, backs up the agent's config first (`.wisp-backup`), and turning the switch off undoes it.
+
+<details>
+<summary><b>Set it up by hand</b></summary>
+
+For any other MCP client, use **Copy setup for another agent** in the same page, or run the server directly:
 
 ```
-wisp                       jalankan island
-wisp --settings            buka pengaturan
-wisp send laporan.pdf      taruh file di rak transfer HP
-wisp note "teks"           kirim catatan
-wisp status -t "Build" -p 40
-wisp status --clear
-wisp toast "Selesai"
-wisp todo "09:30 Telepon klinik" [--daily]
-wisp todo --list
-wisp --pulse [--json]      cetak kuota agent
-wisp --mcp                 server MCP lewat stdio
-wisp --install             pasang untuk akun ini (sama dengan wisp-setup.exe)
-wisp --uninstall           hapus salinan yang terpasang
+wisp --mcp
 ```
 
-Pintasan: Alt+Shift+W menampilkan atau menyembunyikan island, Alt+Shift+Space untuk ketik suara bila diaktifkan. Klik kanan island atau ikon tray untuk menu.
-
-Saat panel terbuka: panah atas dan bawah berganti bagian, Tab memilih tombol, Enter atau Spasi menekannya, Spasi menjeda lagu, panah kiri dan kanan memajukan lagu 5 detik, Esc menutup. Di jendela pengaturan, panah atas dan bawah berganti halaman. Klik sebuah pesan untuk membuka bagian yang dimaksud.
-
-Kalau ingin memasang status line Claude Code sendiri, tanpa sakelar di Pengaturan, tambahkan ini ke `~/.claude/settings.json`:
+To let Claude Code report its quota through its status line, add this to `~/.claude/settings.json`:
 
 ```json
 "statusLine": { "type": "command", "command": "C:/Tools/Wisp/wisp.exe --usage claude" }
 ```
 
-## Ringan
+</details>
 
-`wisp.exe` hanya memakai 47 paket Rust. Angka di bawah diukur untuk versi 0.4.0 di laptop Windows 11 dengan layar 165 Hz; skrip pengukurnya juga berjalan pada setiap build:
+## Install
 
-- Memori: sekitar 4 MB di kolom Memory Task Manager saat lagu dengan sampul dan lirik tampil. Memori privat sekitar 5 MB saat diam, 6,5 MB saat panel terbuka, lalu kembali turun setelah ditutup.
-- Animasi: satu frame saat panel membuka atau berganti tab selesai dalam 2 sampai 3,5 ms, cukup untuk layar 165 Hz. Gerakan bentuk mengikuti refresh layar.
-- CPU saat diam: 0%.
+| File | For |
+|---|---|
+| [**wisp-setup.exe**](https://github.com/gege010/wisp-island/releases/latest/download/wisp-setup.exe) | Installs for your account, without admin rights. Adds a Start Menu entry and an uninstaller. |
+| [**wisp.exe**](https://github.com/gege010/wisp-island/releases/latest/download/wisp.exe) | Portable. Runs from any folder. |
 
-Hal yang membuatnya ringan:
+To update, press **Update now** in **Settings → About**. Nothing is installed until you press it. Settings and received files live in `%LOCALAPPDATA%\Wisp` and stay when you uninstall.
 
-- Satu font Inter variabel yang dipangkas ke huruf Latin (40 KB). Glyph dibuat saat dibutuhkan. Huruf lain (CJK, Arab, dan sebagainya) diambil dari font Windows lewat memory map.
-- Sampul album di-decode dengan WIC bawaan Windows, HTTPS lewat WinHTTP, server transfer memakai `std::net`. Tidak ada crate gambar, TLS, async runtime, atau parser CLI.
-- Saat diam, island tidak menggambar apa pun dan tidur sampai ada kejadian. Buffer gambar panel dilepas saat island menutup.
+## Make it yours
 
-## Membangun
+![The settings window in light and dark](docs/settings.png)
+
+Pill or notch, light or dark, any monitor, English or Indonesian. Wisp can slim down when a window is maximised and hide in full screen.
+
+## Shortcuts
+
+| Keys | Action |
+|---|---|
+| <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>W</kbd> | Show or hide the island |
+| <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>Space</kbd> | Voice typing, once turned on. The keys can be changed. |
+| <kbd>↑</kbd> <kbd>↓</kbd> | Move between sections |
+| <kbd>Tab</kbd>, then <kbd>Enter</kbd> | Choose and press a button |
+| <kbd>Space</kbd> / <kbd>←</kbd> <kbd>→</kbd> | Pause / skip 5 seconds in the music panel |
+| <kbd>Esc</kbd> | Close the panel, or cancel voice typing |
+
+<details>
+<summary><b>Command line</b></summary>
+
+```
+wisp                         start the island
+wisp --settings              open settings
+wisp send report.pdf         put a file on the phone transfer shelf
+wisp note "text"             send a note
+wisp status -t "Build" -p 40 show a live activity
+wisp status --clear          end it
+wisp toast "Done"            show a banner
+wisp todo "09:30 Call the clinic" [--daily]
+wisp todo --list
+wisp --pulse [--json]        print agent quota
+wisp --mcp                   MCP server over stdio
+wisp --install               install for this account
+wisp --uninstall             remove the installed copy
+```
+
+</details>
+
+## Light by design
+
+Measured with 0.4.0 on a Windows 11 laptop with a 165 Hz screen. The same script runs on every build.
+
+| What | Measured |
+|---|---|
+| Private memory, resting or playing music | 4 to 5 MB |
+| Private memory, panel open | about 6 MB |
+| Time to draw a panel frame | about 2 to 3 ms |
+| Program size | 2 MB |
+
+- **It sleeps.** At rest Wisp draws nothing until something changes, and it frees the panel's buffers when it closes.
+- **It uses what Windows has.** Pictures are decoded by WIC and HTTPS goes through WinHTTP, so there is no image, TLS or async crate.
+- **It draws itself.** There is no web view. One 40 KB cut of Inter covers Latin text, and other scripts come from Windows fonts.
+
+## Privacy
+
+Wisp has no account, no analytics and no cloud. Your voice and files stay on your devices. Sign-in files of your agents are never read.
+
+<details>
+<summary><b>Every outside service Wisp talks to</b></summary>
+
+| Service | What is sent | When |
+|---|---|---|
+| [LRCLIB](https://lrclib.net), NetEase Cloud Music | Song title and artist, plus album and length to LRCLIB | Looking up lyrics; results are cached |
+| [iTunes Search](https://performance-partners.apple.com/search-api) | Song title and artist | A player shares no cover; can be turned off |
+| Google Translate | Lyric text | Only with lyric translation on |
+| [Open-Meteo](https://open-meteo.com) | Coordinates of the city you chose | Every 30 minutes; can be turned off |
+| GitHub, Hugging Face | A plain download request | One download of the voice engine and model |
+| GitHub | A plain web request | Checking for a new version; can be turned off |
+
+Agent Pulse reads the session status of Claude Code (`~/.claude/sessions`) and the session log of Codex (`~/.codex/sessions`) on this PC, and runs `claude` or `codex` to ask for the quota. Wisp sends none of it anywhere. You can turn it off per agent.
+
+The phone transfer server accepts only links with a random key and stops when you turn it off. Use it on networks you trust.
+
+</details>
+
+## Build from source
 
 ```
 cargo build --release
 ```
 
-Di Linux atau macOS untuk Windows: pasang `mingw-w64`, lalu `cargo build --release --target x86_64-pc-windows-gnu`. `cargo run --release -- --render-preview out` merender semua screenshot tanpa Windows.
+From Linux or macOS, install `mingw-w64` and add `--target x86_64-pc-windows-gnu`. `cargo run --release -- --render-preview out` draws every state of the island to PNG files.
 
-## Privasi dan layanan luar
+## Credits
 
-- Lirik dari [LRCLIB](https://lrclib.net), atau NetEase Cloud Music bila LRCLIB tidak punya. Judul dan artis lagu dikirim ke sana; hasilnya disimpan di cache lokal.
-- Cuaca dari [Open-Meteo](https://open-meteo.com) memakai koordinat kota yang kamu pilih, tiap 30 menit, dan bisa dimatikan. Jam terbit dan terbenam matahari dihitung tanpa internet.
-- Terjemahan lirik memakai endpoint web publik Google Translate. Hanya teks lirik yang dikirim, dan hanya bila terjemahan diaktifkan.
-- Ketik suara mengunduh whisper.cpp dari GitHub dan model dari Hugging Face sekali saja; suara diproses di komputer sendiri.
-- Gambar sampul yang tidak dibagikan pemutar dicari lewat [iTunes Search](https://performance-partners.apple.com/search-api) dengan judul dan artis lagu. Bisa dimatikan di Pengaturan > Musik.
-- Agent Pulse membaca file status sesi Claude Code (`~/.claude/sessions`) dan catatan sesi Codex (`~/.codex/sessions`) di PC ini, dan menjalankan `claude` atau `codex` untuk menanyakan kuota. Isinya tidak dikirim ke mana pun oleh Wisp, dan file login tidak pernah dibaca. Pembacaan kuota bisa dimatikan di Pengaturan > AI Agent.
-- Cek versi baru (bisa dimatikan) memanggil API rilis GitHub repo ini. Tombol Update hanya mengunduh file `.exe` dari halaman rilis repo ini.
+Released under the [MIT license](LICENSE). [Inter](https://rsms.me/inter/) is used under the [SIL Open Font License](assets/inter-LICENSE.txt). Speech recognition by [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Agent logo shapes come from [Simple Icons](https://simpleicons.org) (CC0); logos and names belong to their owners.
 
-Data disimpan di `%LOCALAPPDATA%\Wisp`.
-
-## Lisensi
-
-MIT, lihat [LICENSE](LICENSE). Font Inter memakai SIL Open Font License, lihat [assets/inter-LICENSE.txt](assets/inter-LICENSE.txt). Bentuk logo agent dari [Simple Icons](https://simpleicons.org) (CC0); logo dan namanya milik masing-masing perusahaan.
+<sub>The pictures on this page are drawn by Wisp's own renderer with made-up songs, files and numbers.</sub>
