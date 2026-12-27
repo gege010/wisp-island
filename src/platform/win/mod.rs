@@ -334,7 +334,7 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     trace("dpi and com ready");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if let Some(d) = util::exe_path().parent() {
-        let _ = std::fs::remove_file(d.join("wisp.old.exe"));
+        setup::clean_old(d);
     }
     setup::refresh_entry();
     let mut cfg = Settings::load(&dir);
@@ -2531,9 +2531,7 @@ fn install_update(url: &str) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&new);
         return Err("The downloaded file is not a Windows program".into());
     }
-    let old = dir.join("wisp.old.exe");
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(&exe, &old).map_err(|e| format!("Could not replace wisp.exe: {e}"))?;
+    let old = setup::set_aside(&exe).map_err(|e| format!("Could not replace wisp.exe: {e}"))?;
     if let Err(e) = std::fs::rename(&new, &exe) {
         let _ = std::fs::rename(&old, &exe);
         return Err(format!("Could not replace wisp.exe: {e}"));

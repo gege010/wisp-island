@@ -184,6 +184,35 @@ pub fn refresh_entry() {
     }
 }
 
+/// The names for replaced copies. An agent keeps the version it started with
+/// open for as long as its session lasts, so there can be several.
+fn old_copies(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    let dir = dir.to_path_buf();
+    (1..=20).map(move |n| dir.join(if n == 1 { "wisp.old.exe".into() } else { format!("wisp.old{n}.exe") }))
+}
+
+/// Removes the replaced copies that nothing uses any more.
+pub fn clean_old(dir: &Path) {
+    old_copies(dir).for_each(|f| {
+        let _ = std::fs::remove_file(f);
+    });
+}
+
+/// Moves a program that may be running to a free name beside it; Windows
+/// allows renaming it. Returns the new name.
+pub fn set_aside(exe: &Path) -> std::io::Result<PathBuf> {
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    clean_old(dir);
+    let mut last = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+    for old in old_copies(dir).filter(|f| !f.exists()) {
+        match std::fs::rename(exe, &old) {
+            Ok(()) => return Ok(old),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 /// Copies this exe into the per-user programs folder and registers it.
 /// `autostart` None keeps the current choice (or asks, without --quiet).
 pub fn install(quiet: bool, autostart: Option<bool>, launch: bool) -> Result<(), String> {
@@ -206,13 +235,16 @@ pub fn install(quiet: bool, autostart: Option<bool>, launch: bool) -> Result<(),
         let me = super::util::exe_path();
         let same = std::fs::canonicalize(&me).ok() == std::fs::canonicalize(&exe).ok();
         if !same {
-            // A copy that is still locked is moved aside first; Windows allows renaming it.
+            // A copy that is still locked is moved aside first.
             let mut copied = std::fs::copy(&me, &exe).is_ok();
             if !copied {
-                let old = dir.join("wisp.old.exe");
-                let _ = std::fs::remove_file(&old);
-                let _ = std::fs::rename(&exe, &old);
-                copied = std::fs::copy(&me, &exe).is_ok();
+                if let Ok(old) = set_aside(&exe) {
+                    copied = std::fs::copy(&me, &exe).is_ok();
+                    if !copied {
+                        let _ = std::fs::remove_file(&exe);
+                        let _ = std::fs::rename(&old, &exe);
+                    }
+                }
             }
             if !copied {
                 return Err(format!("{} {}", t("Could not write", "Tidak bisa menulis"), exe.display()));
@@ -277,7 +309,7 @@ pub fn uninstall(quiet: bool) -> Result<(), String> {
     }
     // This exe may be the installed one, which cannot delete itself while it
     // runs, so a hidden shell removes the known files after we exit.
-    let files: Vec<String> = ["wisp.exe", "wisp.old.exe", "wisp.new.exe"].iter().map(|f| format!("\"{}\"", dir.join(f).display())).collect();
+    let files: Vec<String> = ["wisp.exe", "wisp.old*.exe", "wisp.new.exe"].iter().map(|f| format!("\"{}\"", dir.join(f).display())).collect();
     let script = format!("ping 127.0.0.1 -n 3 > nul & del /f /q {} & rmdir \"{}\"", files.join(" "), dir.display());
     {
         use std::os::windows::process::CommandExt;
@@ -287,4 +319,33 @@ pub fn uninstall(quiet: bool) -> Result<(), String> {
         message(t("Wisp has been removed.", "Wisp sudah dihapus."), false);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// Copies that are still open, as a running program is, do not stop the
+    /// next update.
+    #[test]
+    fn several_old_copies_may_be_in_use() {
+        let dir = std::env::temp_dir().join(format!("wisp-aside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("wisp.exe");
+        let mut held = Vec::new();
+        for n in 0..4 {
+            std::fs::write(&exe, [n]).unwrap();
+            let old = set_aside(&exe).unwrap();
+            assert!(!exe.exists());
+            // Shares reading only, so it cannot be deleted or renamed.
+            held.push(std::fs::OpenOptions::new().read(true).share_mode(1).open(old).unwrap());
+        }
+        clean_old(&dir);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        drop(held);
+        clean_old(&dir);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
