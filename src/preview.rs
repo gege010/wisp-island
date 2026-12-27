@@ -156,7 +156,7 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.focus.rounds = 2;
     shot(&mut m, &mut text, dir, "25-focus.png")?;
     m.tab = Tab::Controls;
-    m.stats = Stats { cpu: 23.0, ram_pct: 61.0, ram_used_gb: 9.8, ram_total_gb: 16.0, own_mb: 12.0, ping_ms: Some(18), ping_running: false, battery: Some((82, true)), uptime_h: 5.0 };
+    m.stats = Stats { cpu: 23.0, ram_pct: 61.0, ram_used_gb: 9.8, ram_total_gb: 16.0, own_mb: 4.1, ping_ms: Some(18), ping_running: false, battery: Some((82, true)), uptime_h: 5.0 };
     m.outputs = vec![
         AudioOut { id: "a".into(), name: "Speakers".into(), kind: Some(DeviceKind::Speaker), default: false },
         AudioOut { id: "b".into(), name: "Buds Pro".into(), kind: Some(DeviceKind::Bluetooth), default: true },

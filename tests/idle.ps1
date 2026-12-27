@@ -58,4 +58,10 @@ $rows | Format-Table -AutoSize | Out-String | Write-Output
 "cpu_percent_of_machine: $([math]::Round($cpu, 3))"
 "private_mb_median: $(($rows.private_mb | Sort-Object)[7])"
 "working_set_mb_median: $(($rows.working_set_mb | Sort-Object)[7])"
+# Task Manager's Memory column is the private working set.
+try {
+  $name = (Get-Process -Id $p.Id).ProcessName
+  $pws = (Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -eq $p.Id }).WorkingSetPrivate
+  "task_manager_memory_mb: $([math]::Round($pws / 1MB, 2))"
+} catch { "task_manager_memory_mb: unavailable ($_)" }
 Stop-Process -Id $p.Id
