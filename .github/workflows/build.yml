@@ -18,6 +18,16 @@ jobs:
       - run: cargo build --release
       - name: Smoke test the CLI and MCP server
         run: python tests/smoke.py target/release/wisp.exe
+      - name: Make the setup file
+        shell: pwsh
+        run: Copy-Item target/release/wisp.exe target/release/wisp-setup.exe
+      # Attach right after the tests, build and smoke test, so a slow or
+      # flaky measurement below can never leave a release without files.
+      - name: Attach wisp.exe and wisp-setup.exe to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" target/release/wisp.exe target/release/wisp-setup.exe --clobber
       - name: Render timings
         run: |
           target/release/wisp.exe --bench-render 1
@@ -35,14 +45,6 @@ jobs:
       - name: Update path without a login
         shell: pwsh
         run: ./tests/update.ps1
-      - name: Make the setup file
-        shell: pwsh
-        run: Copy-Item target/release/wisp.exe target/release/wisp-setup.exe
-      - name: Attach wisp.exe and wisp-setup.exe to the release
-        if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" target/release/wisp.exe target/release/wisp-setup.exe --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: wisp-windows-x64
