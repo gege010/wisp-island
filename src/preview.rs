@@ -1,0 +1,197 @@
+//! `--render-preview DIR`: draws every island state with made-up data, so the
+//! look can be checked without running the overlay.
+
+use std::path::Path;
+
+use crate::config::Settings;
+use crate::gfx::Picture;
+use crate::island::model::*;
+use crate::island::render;
+use crate::lyrics::Candidate;
+use crate::pulse::{Snapshot, Window};
+use crate::text::Text;
+
+fn cover() -> Picture {
+    let n = 96u32;
+    let mut px = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
+            let r = (40.0 + 180.0 * u * (1.0 - v)) as u8;
+            let g = (60.0 + 90.0 * v) as u8;
+            let b = (150.0 + 90.0 * (1.0 - u)) as u8;
+            let sun = ((u - 0.66).powi(2) + (v - 0.34).powi(2)).sqrt() < 0.16;
+            if sun { px.extend_from_slice(&[255, 214, 160, 255]) } else { px.extend_from_slice(&[r, g, b, 255]) }
+        }
+    }
+    Picture::from_rgba(n, n, &px).unwrap()
+}
+
+fn settle(m: &mut Island) {
+    let (w, h, r) = m.target_size();
+    m.shape.w.snap(w);
+    m.shape.h.snap(h);
+    m.shape.r.snap(r);
+    m.shape.content.snap(1.0);
+    m.lyric_anim.snap(1.0);
+}
+
+fn shot(m: &mut Island, text: &mut Text, dir: &Path, name: &str) -> std::io::Result<()> {
+    settle(m);
+    let frame = render::render(m, text, 2.0);
+    // Put the island on a soft desktop-like backdrop.
+    let (w, h) = (frame.pm.width() + 48, frame.pm.height() + 24);
+    let mut bg = tiny_skia::Pixmap::new(w, h).unwrap();
+    bg.fill(tiny_skia::Color::from_rgba8(236, 238, 242, 255));
+    crate::gfx::composite(&mut bg, &frame.pm, 24, 0);
+    std::fs::write(dir.join(name), crate::png::encode_pixmap(&bg))
+}
+
+pub fn run(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut text = Text::new();
+    let mut m = Island::new(Settings { language: "en".into(), tour_done: true, ..Settings::default() });
+    m.tick(1000.0);
+    m.clock = "13:40".into();
+    m.date = "Sun 27".into();
+    shot(&mut m, &mut text, dir, "01-idle.png")?;
+    m.cfg.clock_date = true;
+    m.privacy = (true, false);
+    shot(&mut m, &mut text, dir, "02-idle-date-mic.png")?;
+    m.cfg.sys_pill = true;
+    m.stats.cpu = 23.0;
+    m.stats.ram_pct = 61.0;
+    shot(&mut m, &mut text, dir, "02b-idle-system.png")?;
+    m.cfg.sys_pill = false;
+    m.cfg.clock_date = false;
+    m.privacy = (false, false);
+
+    let art = cover();
+    m.media = Media {
+        available: true,
+        title: "Low Tide".into(),
+        artist: "Harbor Lights".into(),
+        album: "Night Ferry".into(),
+        app: "Spotify.exe".into(),
+        playing: true,
+        position: 64.0,
+        duration: 212.0,
+        read_at: m.now,
+        accent: Some(art.accent()),
+        art: Some(art),
+        can_seek: true,
+    };
+    m.eq_phase = 2.1;
+    shot(&mut m, &mut text, dir, "03-media.png")?;
+    let lrc = "[00:58.00]Lanterns over quiet water\n[01:02.00]We keep the window open late\n[01:09.00]Morning finds us half awake\n[01:15.00]Soft static on the radio";
+    m.lyrics.lines = crate::lyrics::parse_lrc(lrc);
+    m.lyrics.candidates = vec![Candidate { lrc: lrc.into(), ..Default::default() }, Candidate { lrc: "[00:01.00]x".into(), ..Default::default() }];
+    m.last_lyric = m.current_lyric();
+    shot(&mut m, &mut text, dir, "04-lyrics.png")?;
+    m.cfg.translate = true;
+    m.lyrics.translated = vec!["Lentera di atas air tenang".into(), "Kita biarkan jendela terbuka larut".into(), "Pagi menemukan kita setengah terjaga".into(), "Desis lembut di radio".into()];
+    shot(&mut m, &mut text, dir, "05-lyrics-translated.png")?;
+
+    m.show_hud(Hud::Volume { pct: 64, muted: false });
+    shot(&mut m, &mut text, dir, "06-hud-volume.png")?;
+    m.show_hud(Hud::Battery { pct: 82, charging: true });
+    shot(&mut m, &mut text, dir, "07-hud-battery.png")?;
+    m.show_hud(Hud::Device { name: "Buds Pro".into(), kind: DeviceKind::Bluetooth, battery: Some(70) });
+    shot(&mut m, &mut text, dir, "08-hud-device.png")?;
+    m.hud = None;
+
+    m.activity = Some(Activity { title: "Building release".into(), detail: Some("cargo build · 214 crates".into()), progress: Some(62) });
+    shot(&mut m, &mut text, dir, "09-activity.png")?;
+    m.activity = None;
+    m.downloads = vec![Download { name: "dataset-v2.zip".into(), bytes: 84_000_000, speed: 12_400_000.0 }];
+    shot(&mut m, &mut text, dir, "10-download.png")?;
+    m.downloads.clear();
+    m.push_toast(ToastKind::File, "Photo from phone", "IMG_2041.jpg · 3.2 MB saved to Downloads");
+    shot(&mut m, &mut text, dir, "11-toast.png")?;
+    m.toast = None;
+    m.voice = Voice::Listening { level: 0.6, since: m.now };
+    shot(&mut m, &mut text, dir, "12-voice.png")?;
+    m.voice = Voice::Idle;
+
+    m.expanded = true;
+    m.tab = Tab::Music;
+    shot(&mut m, &mut text, dir, "20-music.png")?;
+    m.tab = Tab::Agent;
+    let t = crate::pulse::now();
+    m.pulse[0] = Snapshot { updated_at: t - 30, windows: vec![
+        Window { label: "5h".into(), left: 68, resets_at: Some(t + 6300), session_only: false },
+        Window { label: "7d".into(), left: 13, resets_at: Some(t + 187_200), session_only: false },
+    ] };
+    m.pulse[1] = Snapshot { updated_at: t - 10, windows: vec![
+        Window { label: "5h".into(), left: 41, resets_at: Some(t + 4000), session_only: false },
+        Window { label: "7d".into(), left: 77, resets_at: Some(t + 300_000), session_only: false },
+        Window { label: "Context".into(), left: 58, resets_at: None, session_only: true },
+    ] };
+    m.pulse_source = 1;
+    shot(&mut m, &mut text, dir, "21-agent-pulse.png")?;
+    m.tab = Tab::Inbox;
+    m.inbox = vec![
+        Notice { at: t - 40, kind: ToastKind::File, title: "Photo from phone".into(), body: "IMG_2041.jpg saved to Downloads".into() },
+        Notice { at: t - 600, kind: ToastKind::Agent, title: "Claude Code".into(), body: "Tests passed on branch release".into() },
+        Notice { at: t - 4000, kind: ToastKind::Warn, title: "Codex quota low".into(), body: "7d window has 13% left".into() },
+        Notice { at: t - 9000, kind: ToastKind::Done, title: "Focus done".into(), body: "Time for a short break".into() },
+    ];
+    shot(&mut m, &mut text, dir, "22-inbox.png")?;
+    m.tab = Tab::Transfer;
+    shot(&mut m, &mut text, dir, "23-transfer-off.png")?;
+    m.transfer.running = true;
+    m.transfer.url = "http://192.168.1.20:47120/p/8f3a".into();
+    m.transfer.qr = crate::transfer::qr_matrix(&m.transfer.url);
+    m.transfer.phones = 1;
+    m.transfer.items = vec![
+        ShelfItem { id: "1".into(), name: "report-final.pdf".into(), size: 2_400_000, from_phone: false, note: false, at: t },
+        ShelfItem { id: "2".into(), name: "IMG_2041.jpg".into(), size: 3_200_000, from_phone: true, note: false, at: t },
+        ShelfItem { id: "3".into(), name: "Wi-Fi password for guests".into(), size: 0, from_phone: true, note: true, at: t },
+    ];
+    shot(&mut m, &mut text, dir, "24-transfer.png")?;
+    m.tab = Tab::Focus;
+    m.focus.running = true;
+    m.focus.total = 25.0 * 60.0;
+    m.focus.ends_at = m.now + 17.0 * 60.0 + 12.0;
+    m.focus.rounds = 2;
+    shot(&mut m, &mut text, dir, "25-focus.png")?;
+    m.tab = Tab::Controls;
+    m.stats = Stats { cpu: 23.0, ram_pct: 61.0, ram_used_gb: 9.8, ram_total_gb: 16.0, own_mb: 12.0, ping_ms: Some(18), ping_running: false, battery: Some((82, true)), uptime_h: 5.0 };
+    m.outputs = vec![
+        AudioOut { id: "a".into(), name: "Speakers".into(), kind: Some(DeviceKind::Speaker), default: false },
+        AudioOut { id: "b".into(), name: "Buds Pro".into(), kind: Some(DeviceKind::Bluetooth), default: true },
+        AudioOut { id: "c".into(), name: "Monitor".into(), kind: Some(DeviceKind::Display), default: false },
+    ];
+    m.mic_muted = Some(false);
+    shot(&mut m, &mut text, dir, "26-system.png")?;
+    m.tab = Tab::Settings;
+    shot(&mut m, &mut text, dir, "27-settings.png")?;
+    m.tab = Tab::Today;
+    let c = crate::day::city("jakarta");
+    let todo = |id, title: &str, done, daily, at| crate::day::Todo { id, title: title.into(), done, daily, at };
+    m.day = DayView {
+        city: c.name.into(),
+        sun: crate::day::sun_times(c, 2026, 12, 27, 420),
+        now_min: 13 * 60 + 40,
+        clocks: vec![("London".into(), "06:40".into(), -420), ("New York".into(), "01:40".into(), -720), ("Tokyo".into(), "15:40".into(), 120)],
+        weather: Some(crate::day::Weather { temp: 31.0, rain_mm: 0.0, code: 2 }),
+        water: 5,
+        todos: vec![
+            todo(2, "Send the slides to Rani", false, false, Some(15 * 60)),
+            todo(1, "Stretch and refill water", false, true, None),
+            todo(3, "Review the pull request", false, false, None),
+            todo(4, "Morning walk", true, true, Some(6 * 60)),
+        ],
+    };
+    shot(&mut m, &mut text, dir, "29-today.png")?;
+    m.expanded = false;
+    m.focus.running = false;
+    m.media.available = false;
+    m.tour = Some(0);
+    shot(&mut m, &mut text, dir, "28-tour.png")?;
+    m.tour = None;
+    m.cfg.pulse_watch = Some(0);
+    shot(&mut m, &mut text, dir, "13-pulse-pinned.png")?;
+    crate::ui::settings_window::preview(dir, &mut text)?;
+    Ok(())
+}

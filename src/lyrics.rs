@@ -1,0 +1,404 @@
+//! Synced lyrics: LRC parsing, LRCLIB lookups, per-song timing offsets, and
+//! line translation. Everything fetched is cached on disk so a song is looked
+//! up once.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub at: f64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Candidate {
+    pub source: String,
+    pub track: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,
+    pub lrc: String,
+    #[serde(skip)]
+    pub score: f64,
+}
+
+/// Parses LRC text. Lines without timestamps are ignored; one text line may
+/// carry several timestamps. An `[offset:ms]` tag shifts every line.
+pub fn parse_lrc(src: &str) -> Vec<Line> {
+    let mut out = Vec::new();
+    let mut offset = 0.0;
+    for raw in src.lines() {
+        let mut rest = raw.trim();
+        let mut stamps = Vec::new();
+        while let Some(stripped) = rest.strip_prefix('[') {
+            let Some(end) = stripped.find(']') else { break };
+            let tag = &stripped[..end];
+            rest = stripped[end + 1..].trim_start();
+            if let Some(v) = tag.strip_prefix("offset:") {
+                offset = v.trim().parse::<f64>().unwrap_or(0.0) / 1000.0;
+            } else if let Some(t) = parse_stamp(tag) {
+                stamps.push(t);
+            }
+        }
+        for t in stamps {
+            out.push(Line { at: t, text: rest.to_string() });
+        }
+    }
+    for l in &mut out {
+        l.at = (l.at - offset).max(0.0);
+    }
+    out.sort_by(|a, b| a.at.total_cmp(&b.at));
+    out
+}
+
+fn parse_stamp(tag: &str) -> Option<f64> {
+    let (m, s) = tag.split_once(':')?;
+    let m: f64 = m.trim().parse().ok()?;
+    let s: f64 = s.trim().replace(',', ".").parse().ok()?;
+    (m >= 0.0 && (0.0..60.0).contains(&s)).then_some(m * 60.0 + s)
+}
+
+/// Index of the line playing at `pos` seconds.
+pub fn line_at(lines: &[Line], pos: f64) -> Option<usize> {
+    if lines.is_empty() || pos < lines[0].at {
+        return None;
+    }
+    Some(lines.partition_point(|l| l.at <= pos).saturating_sub(1))
+}
+
+pub fn is_instrumental(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || t.chars().all(|c| matches!(c, '♪' | '♫' | '♬' | '…' | '.' | '-' | '*' | ' '))
+}
+
+/// Strips decorations that make lyric searches miss.
+pub fn clean_title(title: &str) -> String {
+    let mut t = title.to_string();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        while let (Some(a), Some(b)) = (t.find(open), t.find(close)) {
+            if b <= a {
+                break;
+            }
+            let inner = t[a + 1..b].to_ascii_lowercase();
+            let noise = ["official", "lyric", "audio", "video", "visualizer", "mv", "m/v", "remaster", "live", "hd", "4k", "explicit"];
+            if noise.iter().any(|n| inner.contains(n)) {
+                t.replace_range(a..=b, "");
+            } else {
+                break;
+            }
+        }
+    }
+    for cut in [" | ", " feat.", " ft.", " (feat", " (ft"] {
+        if let Some(i) = t.to_ascii_lowercase().find(cut) {
+            t.truncate(i);
+        }
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn clean_artist(artist: &str) -> String {
+    let a = artist.trim();
+    let a = a.strip_suffix(" - Topic").unwrap_or(a);
+    let a = a.strip_suffix("VEVO").unwrap_or(a);
+    a.split([',', '&']).next().unwrap_or(a).trim().to_string()
+}
+
+fn norm(s: &str) -> String {
+    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Higher is better. Synced lyrics, matching names and a close duration win.
+pub fn score(c: &Candidate, title: &str, artist: &str, duration: f64) -> f64 {
+    let mut s = 0.0;
+    if c.lrc.contains('[') {
+        s += 40.0;
+    }
+    let (ct, wt) = (norm(&c.track), norm(&clean_title(title)));
+    if !wt.is_empty() && ct == wt {
+        s += 30.0;
+    } else if !wt.is_empty() && (ct.contains(&wt) || wt.contains(&ct)) {
+        s += 15.0;
+    }
+    let (ca, wa) = (norm(&c.artist), norm(&clean_artist(artist)));
+    if !wa.is_empty() && (ca.contains(&wa) || wa.contains(&ca)) {
+        s += 20.0;
+    }
+    if duration > 0.0 && c.duration > 0.0 {
+        let diff = (c.duration - duration).abs();
+        s += (20.0 - diff * 2.0).max(-20.0);
+    }
+    s
+}
+
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn candidates_from_json(v: &Value) -> Vec<Candidate> {
+    let items: Vec<&Value> = match v {
+        Value::Array(a) => a.iter().collect(),
+        Value::Object(_) => vec![v],
+        _ => vec![],
+    };
+    items
+        .into_iter()
+        .filter_map(|it| {
+            let lrc = it.get("syncedLyrics").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)?;
+            Some(Candidate {
+                source: "LRCLIB".into(),
+                track: it.get("trackName").and_then(Value::as_str).unwrap_or("").into(),
+                artist: it.get("artistName").and_then(Value::as_str).unwrap_or("").into(),
+                album: it.get("albumName").and_then(Value::as_str).unwrap_or("").into(),
+                duration: it.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+                lrc,
+                score: 0.0,
+            })
+        })
+        .take(12)
+        .collect()
+}
+
+/// Looks up synced lyrics for a song and returns candidates, best first.
+pub fn search(title: &str, artist: &str, album: &str, duration: f64) -> Vec<Candidate> {
+    let t = clean_title(title);
+    let a = clean_artist(artist);
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let mut all = Vec::new();
+    if duration > 0.0 && !a.is_empty() {
+        let url = format!(
+            "https://lrclib.net/api/get?track_name={}&artist_name={}&album_name={}&duration={}",
+            percent_encode(&t), percent_encode(&a), percent_encode(album), duration.round() as u64
+        );
+        if let Ok(v) = crate::net::get_json(&url) {
+            all.extend(candidates_from_json(&v));
+        }
+    }
+    let url = format!("https://lrclib.net/api/search?track_name={}&artist_name={}", percent_encode(&t), percent_encode(&a));
+    if let Ok(v) = crate::net::get_json(&url) {
+        all.extend(candidates_from_json(&v));
+    }
+    if all.is_empty() {
+        let url = format!("https://lrclib.net/api/search?q={}", percent_encode(&format!("{t} {a}")));
+        if let Ok(v) = crate::net::get_json(&url) {
+            all.extend(candidates_from_json(&v));
+        }
+    }
+    if all.iter().all(|c| parse_lrc(&c.lrc).is_empty()) {
+        all.extend(netease(&t, &a));
+    }
+    rank(all, title, artist, duration)
+}
+
+/// Second source for songs LRCLIB does not have, using NetEase Cloud Music's
+/// public web endpoints. At most three lyric requests per song.
+fn netease(title: &str, artist: &str) -> Vec<Candidate> {
+    let url = format!("https://music.163.com/api/search/get?s={}&type=1&limit=6", percent_encode(&format!("{title} {artist}")));
+    let Ok(v) = crate::net::get_json(&url) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (id, mut cand) in netease_songs(&v).into_iter().take(3) {
+        let url = format!("https://music.163.com/api/song/lyric?id={id}&lv=1");
+        if let Some(lrc) = crate::net::get_json(&url).ok().and_then(|l| l.pointer("/lrc/lyric").and_then(|x| x.as_str()).map(str::to_string)) {
+            if !parse_lrc(&lrc).is_empty() {
+                cand.lrc = lrc;
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+fn netease_songs(v: &serde_json::Value) -> Vec<(u64, Candidate)> {
+    let Some(songs) = v.pointer("/result/songs").and_then(|s| s.as_array()) else { return Vec::new() };
+    songs
+        .iter()
+        .filter_map(|s| {
+            let id = s.get("id")?.as_u64()?;
+            let name = s.get("name")?.as_str()?.to_string();
+            let artist = s.get("artists").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.get("name")?.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            let album = s.pointer("/album/name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+            let duration = s.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0) / 1000.0;
+            Some((id, Candidate { source: "NetEase".into(), track: name, artist, album, duration, lrc: String::new(), score: 0.0 }))
+        })
+        .collect()
+}
+
+pub fn rank(mut all: Vec<Candidate>, title: &str, artist: &str, duration: f64) -> Vec<Candidate> {
+    for c in &mut all {
+        c.score = score(c, title, artist, duration);
+    }
+    all.sort_by(|a, b| b.score.total_cmp(&a.score));
+    all.dedup_by(|a, b| a.lrc == b.lrc);
+    all.truncate(6);
+    all
+}
+
+fn key(title: &str, artist: &str) -> String {
+    format!("{}|{}", norm(title), norm(artist))
+}
+
+fn hash(s: &str) -> u64 {
+    // FNV-1a, stable across runs for cache file names.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Disk caches for lyrics, offsets and translations.
+pub struct Store {
+    dir: PathBuf,
+    offsets: HashMap<String, f64>,
+}
+
+impl Store {
+    pub fn new(data: &Path) -> Self {
+        let dir = data.join("lyrics");
+        let offsets = std::fs::read(dir.join("offsets.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Self { dir, offsets }
+    }
+
+    pub fn offset(&self, title: &str, artist: &str) -> f64 {
+        self.offsets.get(&key(title, artist)).copied().unwrap_or(0.0)
+    }
+
+    pub fn set_offset(&mut self, title: &str, artist: &str, seconds: f64) {
+        let k = key(title, artist);
+        if seconds.abs() < 0.01 {
+            self.offsets.remove(&k);
+        } else {
+            self.offsets.insert(k, (seconds * 10.0).round() / 10.0);
+        }
+        if let Ok(b) = serde_json::to_vec(&self.offsets) {
+            let _ = crate::config::write_atomic(&self.dir.join("offsets.json"), &b);
+        }
+    }
+
+    pub fn cached(&self, title: &str, artist: &str) -> Option<Vec<Candidate>> {
+        let b = std::fs::read(self.dir.join(format!("{:016x}.json", hash(&key(title, artist))))).ok()?;
+        serde_json::from_slice(&b).ok()
+    }
+
+    pub fn save(&self, title: &str, artist: &str, cands: &[Candidate]) {
+        if let Ok(b) = serde_json::to_vec(cands) {
+            let _ = crate::config::write_atomic(&self.dir.join(format!("{:016x}.json", hash(&key(title, artist)))), &b);
+        }
+    }
+
+    pub fn translation(&self, lrc: &str, lang: &str) -> Option<Vec<String>> {
+        let b = std::fs::read(self.dir.join(format!("tr-{lang}-{:016x}.json", hash(lrc)))).ok()?;
+        serde_json::from_slice(&b).ok()
+    }
+
+    pub fn save_translation(&self, lrc: &str, lang: &str, lines: &[String]) {
+        if let Ok(b) = serde_json::to_vec(lines) {
+            let _ = crate::config::write_atomic(&self.dir.join(format!("tr-{lang}-{:016x}.json", hash(lrc))), &b);
+        }
+    }
+}
+
+/// Translates lyric lines in batches. Instrumental lines stay empty. Lines
+/// already in the target language come back unchanged and are blanked so the
+/// island does not repeat them.
+pub fn translate(lines: &[Line], lang: &str) -> Result<Vec<String>, String> {
+    let mut out = vec![String::new(); lines.len()];
+    let idx: Vec<usize> = (0..lines.len()).filter(|&i| !is_instrumental(&lines[i].text)).collect();
+    for chunk in idx.chunks(40) {
+        let joined = chunk.iter().map(|&i| lines[i].text.replace('\n', " ")).collect::<Vec<_>>().join("\n");
+        let url = format!(
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t&q={}",
+            percent_encode(lang),
+            percent_encode(&joined)
+        );
+        let v = crate::net::get_json(&url)?;
+        let mut text = String::new();
+        if let Some(parts) = v.get(0).and_then(Value::as_array) {
+            for p in parts {
+                if let Some(s) = p.get(0).and_then(Value::as_str) {
+                    text.push_str(s);
+                }
+            }
+        }
+        let detected = v.get(2).and_then(Value::as_str).unwrap_or("");
+        let pieces: Vec<&str> = text.split('\n').collect();
+        if pieces.len() == chunk.len() && !detected.eq_ignore_ascii_case(lang) {
+            for (k, &i) in chunk.iter().enumerate() {
+                let t = pieces[k].trim();
+                if !t.eq_ignore_ascii_case(lines[i].text.trim()) {
+                    out[i] = t.to_string();
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lrc_parsing() {
+        let l = parse_lrc("[ar:Someone]\n[00:01.50]First\n[00:10.00][00:20.00]Twice\nplain\n[01:02,25]Comma\n[offset:500]");
+        assert_eq!(l.len(), 4);
+        assert!((l[0].at - 1.0).abs() < 1e-9);
+        assert_eq!(l[1].text, "Twice");
+        assert!((l[3].at - 61.75).abs() < 1e-9);
+        assert_eq!(line_at(&l, 0.5), None);
+        assert_eq!(line_at(&l, 9.4), Some(0));
+        assert_eq!(line_at(&l, 25.0), Some(2));
+        assert_eq!(line_at(&l, 999.0), Some(3));
+        assert!(is_instrumental(" ♪ "));
+        assert!(!is_instrumental("hi"));
+    }
+
+    #[test]
+    fn cleaning_and_ranking() {
+        assert_eq!(clean_title("Low Tide (Official Video) [HD]"), "Low Tide");
+        assert_eq!(clean_title("Harbor Song feat. Someone"), "Harbor Song");
+        assert_eq!(clean_title("Song (Acoustic)"), "Song (Acoustic)");
+        assert_eq!(clean_artist("Wisp Band - Topic"), "Wisp Band");
+        assert_eq!(clean_artist("A, B & C"), "A");
+        let good = Candidate { track: "Low Tide".into(), artist: "Wisp Band".into(), duration: 200.0, lrc: "[00:01.00]x".into(), ..Default::default() };
+        let far = Candidate { track: "Low Tide".into(), artist: "Other".into(), duration: 260.0, lrc: "[00:01.00]y".into(), ..Default::default() };
+        let r = rank(vec![far, good.clone()], "Low Tide (Official Video)", "Wisp Band - Topic", 201.0);
+        assert_eq!(r[0].lrc, good.lrc);
+        assert_eq!(percent_encode("a b&ç"), "a%20b%26%C3%A7");
+    }
+
+    #[test]
+    fn offsets_persist() {
+        let d = std::env::temp_dir().join(format!("wisp-lyr-{}", std::process::id()));
+        let mut s = Store::new(&d);
+        s.set_offset("Song", "Band", 0.44);
+        assert!((Store::new(&d).offset("song", "BAND") - 0.4).abs() < 1e-9);
+        s.set_offset("Song", "Band", 0.0);
+        assert_eq!(Store::new(&d).offset("Song", "Band"), 0.0);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn netease_search_parsing() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"result":{"songs":[{"id":7,"name":"Low Tide","artists":[{"name":"Harbor"},{"name":"Lights"}],"album":{"name":"Shore"},"duration":201000}]}}"#).unwrap();
+        let s = netease_songs(&v);
+        assert_eq!((s[0].0, s[0].1.artist.as_str(), s[0].1.duration), (7, "Harbor, Lights", 201.0));
+    }
+}

@@ -1,0 +1,216 @@
+//! User settings, stored as JSON in the data folder.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Shape {
+    #[default]
+    Pill,
+    Notch,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub language: String,
+    pub shape: Shape,
+    /// "primary", "cursor", or a 1-based monitor number.
+    pub monitor: String,
+    pub hud: bool,
+    pub hide_windows_osd: bool,
+    pub lyrics: bool,
+    pub translate: bool,
+    pub translate_to: String,
+    pub clock_date: bool,
+    pub clock_24h: bool,
+    pub downloads: bool,
+    pub compact_when_maximized: bool,
+    pub hide_in_fullscreen: bool,
+    pub notifications: bool,
+    pub autostart: bool,
+    pub privacy_dots: bool,
+    pub focus_minutes: u32,
+    pub break_minutes: u32,
+    pub voice: bool,
+    pub voice_model: String,
+    pub voice_language: String,
+    pub transfer: bool,
+    pub pulse_watch: Option<usize>,
+    pub pulse_masked: bool,
+    pub pulse_alert: u8,
+    pub update_check: bool,
+    pub tour_done: bool,
+    pub reduce_motion: bool,
+    pub city: String,
+    pub world_clocks: Vec<String>,
+    pub weather: bool,
+    pub water_minutes: u32,
+    pub eye_minutes: u32,
+    pub water_goal: u8,
+    pub sys_pill: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: "id".into(),
+            shape: Shape::Pill,
+            monitor: "primary".into(),
+            hud: true,
+            hide_windows_osd: true,
+            lyrics: true,
+            translate: false,
+            translate_to: "id".into(),
+            clock_date: false,
+            clock_24h: true,
+            downloads: true,
+            compact_when_maximized: false,
+            hide_in_fullscreen: true,
+            notifications: true,
+            autostart: false,
+            privacy_dots: true,
+            focus_minutes: 25,
+            break_minutes: 5,
+            voice: false,
+            voice_model: "base".into(),
+            voice_language: "auto".into(),
+            transfer: false,
+            pulse_watch: None,
+            pulse_masked: false,
+            pulse_alert: 15,
+            update_check: true,
+            tour_done: false,
+            reduce_motion: false,
+            city: "jakarta".into(),
+            world_clocks: vec!["london".into(), "new_york".into(), "tokyo".into()],
+            weather: true,
+            water_minutes: 0,
+            eye_minutes: 0,
+            water_goal: 8,
+            sys_pill: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn en(&self) -> bool {
+        self.language == "en"
+    }
+
+    /// Keeps values inside the ranges the UI offers.
+    pub fn sanitize(&mut self) {
+        if !crate::day::CITIES.iter().any(|c| c.key == self.city) {
+            self.city = "jakarta".into();
+        }
+        let mut seen = Vec::new();
+        self.world_clocks.retain(|k| crate::day::CITIES.iter().any(|c| c.key == k) && !seen.contains(k) && {
+            seen.push(k.clone());
+            true
+        });
+        self.world_clocks.truncate(3);
+        if !matches!(self.water_minutes, 0 | 30 | 45 | 60 | 90) {
+            self.water_minutes = 0;
+        }
+        if !matches!(self.eye_minutes, 0 | 20 | 30 | 45) {
+            self.eye_minutes = 0;
+        }
+        self.water_goal = self.water_goal.clamp(4, 12);
+        if !matches!(self.language.as_str(), "id" | "en") {
+            self.language = "id".into();
+        }
+        if !matches!(self.focus_minutes, 5..=120) {
+            self.focus_minutes = 25;
+        }
+        if !matches!(self.break_minutes, 1..=60) {
+            self.break_minutes = 5;
+        }
+        if !matches!(self.voice_model.as_str(), "base" | "small") {
+            self.voice_model = "base".into();
+        }
+        if self.monitor != "primary" && self.monitor != "cursor" && self.monitor.parse::<u8>().is_err() {
+            self.monitor = "primary".into();
+        }
+        self.pulse_alert = self.pulse_alert.clamp(5, 50);
+        if self.translate_to.len() > 8 || !self.translate_to.chars().all(|c| c.is_ascii_alphabetic() || c == '-') {
+            self.translate_to = "id".into();
+        }
+        if self.pulse_watch.is_some_and(|w| w > 2) {
+            self.pulse_watch = None;
+        }
+    }
+
+    pub fn path(dir: &Path) -> PathBuf {
+        dir.join("settings.json")
+    }
+
+    pub fn load(dir: &Path) -> Self {
+        let mut s: Settings = std::fs::read(Self::path(dir))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        s.sanitize();
+        s
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        write_atomic(&Self::path(dir), &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Writes these settings to a file the user picked (export).
+    pub fn save_to(&self, file: &Path) -> std::io::Result<()> {
+        let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(file, body)
+    }
+
+    pub fn import(file: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+        if bytes.len() > 64 * 1024 {
+            return Err("File too large".into());
+        }
+        let mut s: Settings = serde_json::from_slice(&bytes).map_err(|_| "Not a Wisp settings file".to_string())?;
+        s.sanitize();
+        Ok(s)
+    }
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+pub fn data_dir(custom: Option<PathBuf>) -> PathBuf {
+    custom.unwrap_or_else(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir())
+            .join("Wisp")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_sanitize() {
+        let dir = std::env::temp_dir().join(format!("wisp-cfg-{}", std::process::id()));
+        let mut s = Settings { language: "en".into(), focus_minutes: 45, ..Settings::default() };
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), s);
+        std::fs::write(Settings::path(&dir), br#"{"language":"xx","focus_minutes":999,"monitor":"evil","pulse_watch":9}"#).unwrap();
+        let t = Settings::load(&dir);
+        assert_eq!(t.language, "id");
+        assert_eq!(t.focus_minutes, 25);
+        assert_eq!(t.monitor, "primary");
+        assert_eq!(t.pulse_watch, None);
+        s.language = "id".into();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

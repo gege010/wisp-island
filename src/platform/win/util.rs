@@ -1,0 +1,171 @@
+//! Small Win32 helpers shared by the platform modules.
+
+use std::path::{Path, PathBuf};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn wide_path(p: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn from_wide(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+    }
+}
+
+pub fn from_wide_buf(b: &[u16]) -> String {
+    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf16_lossy(&b[..n])
+}
+
+/// Opens a file, folder or https URL with the default handler.
+pub fn shell_open(target: &str) {
+    let op = wide("open");
+    let t = wide(target);
+    unsafe {
+        ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), t.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Shows a file selected in Explorer.
+pub fn reveal(path: &Path) {
+    let op = wide("open");
+    let exe = wide("explorer.exe");
+    let args = wide(&format!("/select,\"{}\"", path.display()));
+    unsafe {
+        ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), exe.as_ptr(), args.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+pub fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    unsafe {
+        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p);
+        let out = (hr >= 0 && !p.is_null()).then(|| PathBuf::from(from_wide(p)));
+        windows_sys::Win32::System::Com::CoTaskMemFree(p as *const _);
+        out
+    }
+}
+
+pub fn exe_path() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wisp.exe"))
+}
+
+pub fn post(hwnd: HWND, msg: u32, w: usize, l: isize) {
+    if !hwnd.is_null() {
+        unsafe {
+            PostMessageW(hwnd, msg, w, l);
+        }
+    }
+}
+
+/// Seconds since an arbitrary start, monotonic.
+pub fn clock() -> f64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
+
+pub fn local_time() -> windows_sys::Win32::Foundation::SYSTEMTIME {
+    unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    }
+}
+
+/// Minutes since 1601 for a SYSTEMTIME (whatever zone it is in).
+fn st_minutes(t: &SYSTEMTIME) -> i64 {
+    let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    unsafe { windows_sys::Win32::System::Time::SystemTimeToFileTime(t, &mut ft) };
+    ((ft.dwHighDateTime as i64) << 32 | ft.dwLowDateTime as i64) / 600_000_000
+}
+
+pub fn minutes_to_st(m: i64) -> SYSTEMTIME {
+    let v = (m * 600_000_000) as u64;
+    let ft = FILETIME { dwLowDateTime: v as u32, dwHighDateTime: (v >> 32) as u32 };
+    unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::Time::FileTimeToSystemTime(&ft, &mut t);
+        t
+    }
+}
+
+pub fn utc_minutes() -> i64 {
+    unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetSystemTime(&mut t);
+        st_minutes(&t)
+    }
+}
+
+/// This computer's offset from UTC in minutes, daylight saving included.
+pub fn local_offset() -> i32 {
+    (st_minutes(&local_time()) - utc_minutes()) as i32
+}
+
+/// The current offset of a Windows time zone (by its key, such as
+/// "Tokyo Standard Time"), daylight saving included.
+pub fn zone_offset(key: &str) -> Option<i32> {
+    use windows_sys::Win32::System::Time::*;
+    let want: Vec<u16> = key.encode_utf16().collect();
+    unsafe {
+        let mut utc = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetSystemTime(&mut utc);
+        for i in 0..512 {
+            let mut z: DYNAMIC_TIME_ZONE_INFORMATION = std::mem::zeroed();
+            if EnumDynamicTimeZoneInformation(i, &mut z) != 0 {
+                return None;
+            }
+            let len = z.TimeZoneKeyName.iter().position(|&c| c == 0).unwrap_or(z.TimeZoneKeyName.len());
+            if z.TimeZoneKeyName[..len] == want[..] {
+                let mut local = std::mem::zeroed();
+                if SystemTimeToTzSpecificLocalTimeEx(&z, &utc, &mut local) == 0 {
+                    return None;
+                }
+                return Some((st_minutes(&local) - st_minutes(&utc)) as i32);
+            }
+        }
+    }
+    None
+}
+
+pub fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+    let w = wide(text);
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let bytes = w.len() * 2;
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        let mut ok = false;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                GlobalUnlock(h);
+                ok = !SetClipboardData(13 /* CF_UNICODETEXT */, h as HANDLE).is_null();
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}

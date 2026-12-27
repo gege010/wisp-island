@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0c0f">
+<meta name="referrer" content="no-referrer">
+<title>Wisp</title>
+<style>
+:root{--ink:#0b0c0f;--card:#15171b;--line:#22252b;--text:#f3f4f2;--muted:#9aa0a6;--mint:#6eecc4;--amber:#ffba5c}
+*{box-sizing:border-box;margin:0}
+body{background:radial-gradient(120% 60% at 50% -10%,#1c2a26 0%,var(--ink) 55%);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;min-height:100vh;padding:max(18px,env(safe-area-inset-top)) 16px 40px}
+.wrap{max-width:560px;margin:0 auto}
+header{display:flex;align-items:center;gap:12px;margin:6px 0 22px}
+.mark{display:flex;gap:4px;align-items:center;height:22px}.mark i{display:block;width:4px;border-radius:3px;background:var(--mint)}
+.mark i:nth-child(1){height:10px;margin-top:4px}.mark i:nth-child(2){height:20px}.mark i:nth-child(3){height:14px;margin-top:-3px}
+h1{font-size:22px;font-weight:800;letter-spacing:-.02em}
+.sub{color:var(--muted);font-size:13px;margin-left:auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:22px;padding:16px;margin-bottom:14px}
+.drop{display:flex;flex-direction:column;align-items:center;gap:10px;padding:26px 16px;border:1.5px dashed #2f343b;border-radius:18px;text-align:center}
+.drop.over{border-color:var(--mint);background:#16241f}
+button,.btn{appearance:none;border:0;border-radius:14px;padding:12px 18px;font:600 15px system-ui,sans-serif;cursor:pointer}
+.primary{background:var(--mint);color:#062419}.quiet{background:#22262c;color:var(--text)}
+textarea{width:100%;min-height:84px;resize:vertical;background:#0f1114;border:1px solid var(--line);border-radius:14px;color:var(--text);padding:12px;font:15px system-ui,sans-serif}
+.row{display:flex;align-items:center;gap:12px;padding:12px 4px;border-top:1px solid var(--line)}
+.row:first-child{border-top:0}
+.ico{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;background:#1e2a26;color:var(--mint);flex:none;font-size:17px}
+.ico.pc{background:#1f2433;color:#9db4ff}
+.name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meta{color:var(--muted);font-size:12.5px}
+.grow{flex:1;min-width:0}
+.bar{height:6px;border-radius:3px;background:#22262c;overflow:hidden;margin-top:10px;display:none}.bar i{display:block;height:100%;width:0;background:var(--mint);transition:width .2s}
+.empty{color:var(--muted);text-align:center;padding:18px 0}
+.tag{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:2px 4px 8px}
+a{color:inherit;text-decoration:none}
+.note{white-space:pre-wrap;color:#d6d8d4;font-size:14px;margin-top:4px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#f3f4f2;color:#0b0c0f;padding:10px 16px;border-radius:14px;font-weight:600;opacity:0;transition:opacity .2s}
+.toast.on{opacity:1}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header><div class="mark"><i></i><i></i><i></i></div><h1>Wisp</h1><span class="sub" id="status">Connected</span></header>
+
+<div class="card">
+  <div class="drop" id="drop">
+    <div style="font-weight:700">Send to your PC</div>
+    <div class="meta">Photos, videos or any file up to 4 GB</div>
+    <label class="btn primary">Choose files<input id="pick" type="file" multiple hidden></label>
+  </div>
+  <div class="bar" id="bar"><i id="fill"></i></div>
+  <div class="meta" id="progress" style="margin-top:6px"></div>
+</div>
+
+<div class="card">
+  <div class="tag">Note</div>
+  <textarea id="note" placeholder="Type or paste text for your PC"></textarea>
+  <div style="display:flex;justify-content:flex-end;margin-top:10px"><button class="quiet" id="send">Send note</button></div>
+</div>
+
+<div class="tag">Shelf</div>
+<div class="card" id="list"><div class="empty">Nothing here yet</div></div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const $=s=>document.querySelector(s);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const size=b=>b<1e3?b+' B':b<1e6?(b/1e3).toFixed(0)+' KB':b<1e9?(b/1e6).toFixed(1)+' MB':(b/1e9).toFixed(2)+' GB';
+function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');setTimeout(()=>e.classList.remove('on'),2200)}
+async function load(){
+  try{
+    const r=await fetch('api/items',{cache:'no-store'});
+    if(!r.ok)throw 0;
+    const d=await r.json();
+    $('#status').textContent='Connected';
+    const l=$('#list');
+    if(!d.items.length){l.innerHTML='<div class="empty">Nothing here yet</div>';return}
+    l.innerHTML=d.items.map(i=>{
+      const icon=i.note!==null&&i.note!==undefined?'✎':(i.fromPhone?'↑':'↓');
+      const body=i.note!=null?`<div class="note">${esc(i.note)}</div>`:`<div class="meta">${i.fromPhone?'From this phone':'From PC'} · ${size(i.size)}</div>`;
+      const act=i.note!=null?`<button class="quiet" data-copy="${esc(i.id)}">Copy</button>`:`<a class="btn quiet" href="api/file/${encodeURIComponent(i.id)}" download>Save</a>`;
+      return `<div class="row"><div class="ico ${i.fromPhone?'':'pc'}">${icon}</div><div class="grow"><div class="name">${esc(i.name)}</div>${body}</div>${act}</div>`
+    }).join('');
+    l.querySelectorAll('[data-copy]').forEach(b=>b.onclick=async()=>{
+      const it=d.items.find(x=>x.id===b.dataset.copy);
+      try{await navigator.clipboard.writeText(it.note);toast('Copied')}catch(e){toast('Long-press the text to copy')}
+    });
+  }catch(e){$('#status').textContent='Offline'}
+}
+function upload(files){
+  const list=[...files];if(!list.length)return;
+  let i=0;$('#bar').style.display='block';
+  const next=()=>{
+    if(i>=list.length){$('#progress').textContent='All sent';$('#bar').style.display='none';load();return}
+    const f=list[i];const x=new XMLHttpRequest();
+    x.open('POST','api/upload?name='+encodeURIComponent(f.name));
+    x.upload.onprogress=e=>{if(e.lengthComputable){$('#fill').style.width=(e.loaded/e.total*100)+'%';$('#progress').textContent=`${i+1}/${list.length} · ${f.name} · ${Math.round(e.loaded/e.total*100)}%`}};
+    x.onload=()=>{if(x.status>=300)toast('Could not send '+f.name);i++;next()};
+    x.onerror=()=>{toast('Connection lost');$('#bar').style.display='none'};
+    x.send(f);
+  };next();
+}
+$('#pick').onchange=e=>upload(e.target.files);
+const drop=$('#drop');
+['dragenter','dragover'].forEach(t=>drop.addEventListener(t,e=>{e.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(t=>drop.addEventListener(t,e=>{e.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('drop',e=>upload(e.dataTransfer.files));
+$('#send').onclick=async()=>{
+  const t=$('#note').value.trim();if(!t)return;
+  const r=await fetch('api/note',{method:'POST',body:t});
+  if(r.ok){$('#note').value='';toast('Note sent');load()}else toast('Could not send')
+};
+load();
+setInterval(()=>{if(!document.hidden)load()},4000);
+</script>
+</body>
+</html>

@@ -1,0 +1,306 @@
+//! The "Today" tab: sunrise and sunset, a world clock, weather, water and eye
+//! breaks, and a small to-do list. Everything here is computed locally except
+//! the weather.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+pub struct City {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub lat: f64,
+    pub lon: f64,
+    /// Windows time zone key, used for the real offset including daylight saving.
+    pub tz: &'static str,
+    /// Standard offset from UTC in minutes, used when Windows cannot tell.
+    pub std_offset: i32,
+}
+
+const fn c(key: &'static str, name: &'static str, lat: f64, lon: f64, tz: &'static str, std_offset: i32) -> City {
+    City { key, name, lat, lon, tz, std_offset }
+}
+
+pub const CITIES: [City; 24] = [
+    c("jakarta", "Jakarta", -6.2088, 106.8456, "SE Asia Standard Time", 420),
+    c("singapore", "Singapore", 1.3521, 103.8198, "Singapore Standard Time", 480),
+    c("bangkok", "Bangkok", 13.7563, 100.5018, "SE Asia Standard Time", 420),
+    c("manila", "Manila", 14.5995, 120.9842, "Singapore Standard Time", 480),
+    c("tokyo", "Tokyo", 35.6762, 139.6503, "Tokyo Standard Time", 540),
+    c("seoul", "Seoul", 37.5665, 126.9780, "Korea Standard Time", 540),
+    c("shanghai", "Shanghai", 31.2304, 121.4737, "China Standard Time", 480),
+    c("mumbai", "Mumbai", 19.0760, 72.8777, "India Standard Time", 330),
+    c("dubai", "Dubai", 25.2048, 55.2708, "Arabian Standard Time", 240),
+    c("istanbul", "Istanbul", 41.0082, 28.9784, "Turkey Standard Time", 180),
+    c("nairobi", "Nairobi", -1.2921, 36.8219, "E. Africa Standard Time", 180),
+    c("johannesburg", "Johannesburg", -26.2041, 28.0473, "South Africa Standard Time", 120),
+    c("lagos", "Lagos", 6.5244, 3.3792, "W. Central Africa Standard Time", 60),
+    c("berlin", "Berlin", 52.5200, 13.4050, "W. Europe Standard Time", 60),
+    c("paris", "Paris", 48.8566, 2.3522, "Romance Standard Time", 60),
+    c("london", "London", 51.5072, -0.1276, "GMT Standard Time", 0),
+    c("sao_paulo", "São Paulo", -23.5505, -46.6333, "E. South America Standard Time", -180),
+    c("mexico_city", "Mexico City", 19.4326, -99.1332, "Central Standard Time (Mexico)", -360),
+    c("new_york", "New York", 40.7128, -74.0060, "Eastern Standard Time", -300),
+    c("chicago", "Chicago", 41.8781, -87.6298, "Central Standard Time", -360),
+    c("los_angeles", "Los Angeles", 34.0522, -118.2437, "Pacific Standard Time", -480),
+    c("honolulu", "Honolulu", 21.3069, -157.8583, "Hawaiian Standard Time", -600),
+    c("sydney", "Sydney", -33.8688, 151.2093, "AUS Eastern Standard Time", 600),
+    c("auckland", "Auckland", -36.8485, 174.7633, "New Zealand Standard Time", 720),
+];
+
+pub fn city(key: &str) -> &'static City {
+    CITIES.iter().find(|c| c.key == key).unwrap_or(&CITIES[0])
+}
+
+/// Days since 2000-01-01 12:00 UTC, at 0:00 UTC of a civil date.
+fn days_j2000(y: i32, m: u32, d: u32) -> f64 {
+    let (y, m) = if m <= 2 { (y - 1, m + 12) } else { (y, m) };
+    let a = (y as f64 / 100.0).floor();
+    let b = 2.0 - a + (a / 4.0).floor();
+    let jd = (365.25 * (y as f64 + 4716.0)).floor() + (30.6001 * (m as f64 + 1.0)).floor() + d as f64 + b - 1524.5;
+    jd - 2451545.0
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sun {
+    /// Sunrise and sunset as minutes after local midnight.
+    Day { rise: i32, set: i32 },
+    /// The sun stays up all day (polar summer).
+    AlwaysUp,
+    /// The sun stays down all day (polar winter).
+    #[default]
+    AlwaysDown,
+}
+
+/// Sunrise and sunset for a city on a local date, with `offset` minutes from UTC.
+pub fn sun_times(c: &City, y: i32, m: u32, d: u32, offset: i32) -> Sun {
+    let rad = std::f64::consts::PI / 180.0;
+    let tz = offset as f64 / 60.0;
+    let n = days_j2000(y, m, d) + (12.0 - tz) / 24.0;
+    // Low-precision solar coordinates (good to about a minute).
+    let g = (357.529 + 0.98560028 * n).rem_euclid(360.0) * rad;
+    let q = (280.459 + 0.98564736 * n).rem_euclid(360.0);
+    let lambda = (q + 1.915 * g.sin() + 0.020 * (2.0 * g).sin()) * rad;
+    let eps = (23.439 - 0.00000036 * n) * rad;
+    let decl = (eps.sin() * lambda.sin()).asin();
+    let ra = (eps.cos() * lambda.sin()).atan2(lambda.cos()) / rad / 15.0;
+    let eqt = (q / 15.0 - ra.rem_euclid(24.0) + 12.0).rem_euclid(24.0) - 12.0;
+    let noon = 12.0 + tz - c.lon / 15.0 - eqt;
+    let phi = c.lat * rad;
+    // The sun's centre 0.833° below the horizon: refraction plus its radius.
+    let v = ((-0.833 * rad).sin() - phi.sin() * decl.sin()) / (phi.cos() * decl.cos());
+    if v <= -1.0 {
+        return Sun::AlwaysUp;
+    }
+    if v >= 1.0 {
+        return Sun::AlwaysDown;
+    }
+    let half = v.acos() / rad / 15.0;
+    let min = |h: f64| ((h * 60.0).round() as i32).rem_euclid(1440);
+    Sun::Day { rise: min(noon - half), set: min(noon + half) }
+}
+
+/// "+3h", "-12h 30m": how far a city's clock is from yours.
+pub fn offset_label(diff_min: i32) -> String {
+    let sign = if diff_min < 0 { "-" } else { "+" };
+    let a = diff_min.abs();
+    if a % 60 == 0 { format!("{sign}{}h", a / 60) } else { format!("{sign}{}h {}m", a / 60, a % 60) }
+}
+
+pub fn hhmm(min: i32) -> String {
+    format!("{:02}:{:02}", min.rem_euclid(1440) / 60, min.rem_euclid(60))
+}
+
+/// "09:30" → minutes after midnight.
+pub fn parse_hhmm(s: &str) -> Option<i32> {
+    let (h, m) = s.trim().split_once([':', '.'])?;
+    let (h, m): (i32, i32) = (h.parse().ok()?, m.parse().ok()?);
+    ((0..24).contains(&h) && (0..60).contains(&m) && s.trim().len() <= 5).then_some(h * 60 + m)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Todo {
+    pub id: u64,
+    pub title: String,
+    #[serde(default)]
+    pub done: bool,
+    /// Repeats every day: ticks clear at midnight.
+    #[serde(default)]
+    pub daily: bool,
+    /// Reminder time, minutes after midnight.
+    #[serde(default)]
+    pub at: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DayStore {
+    pub todos: Vec<Todo>,
+    /// The day the water count and daily ticks belong to, as YYYY-MM-DD.
+    pub date: String,
+    pub water: u8,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+pub const MAX_TODOS: usize = 40;
+
+impl DayStore {
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("today.json");
+        let mut s: DayStore = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        s.todos.truncate(MAX_TODOS);
+        for t in &mut s.todos {
+            t.title = clean_title(&t.title);
+        }
+        s.path = path;
+        s
+    }
+
+    pub fn save(&self) {
+        if let Ok(b) = serde_json::to_vec_pretty(self) {
+            let _ = crate::config::write_atomic(&self.path, &b);
+        }
+    }
+
+    /// Starts a new day: resets water and daily ticks, drops finished one-off items.
+    pub fn roll(&mut self, today: &str) -> bool {
+        if self.date == today {
+            return false;
+        }
+        let first = self.date.is_empty();
+        self.date = today.to_string();
+        self.water = 0;
+        if !first {
+            self.todos.retain(|t| t.daily || !t.done);
+            for t in &mut self.todos {
+                t.done = false;
+            }
+        }
+        true
+    }
+
+    pub fn add(&mut self, title: &str, daily: bool, at: Option<i32>) -> Option<u64> {
+        let title = clean_title(title);
+        if title.is_empty() || self.todos.len() >= MAX_TODOS {
+            return None;
+        }
+        let id = self.todos.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        self.todos.push(Todo { id, title, done: false, daily, at });
+        Some(id)
+    }
+
+    pub fn toggle(&mut self, id: u64) {
+        if let Some(t) = self.todos.iter_mut().find(|t| t.id == id) {
+            t.done = !t.done;
+        }
+    }
+
+    pub fn remove(&mut self, id: u64) {
+        self.todos.retain(|t| t.id != id);
+    }
+
+    /// Open items, timed ones first by time, then the rest in order.
+    pub fn sorted(&self) -> Vec<Todo> {
+        let mut v = self.todos.clone();
+        v.sort_by_key(|t| (t.done, t.at.unwrap_or(i32::MAX)));
+        v
+    }
+}
+
+/// Parses "09:00 call mum" into a reminder time and the title.
+pub fn split_time(input: &str) -> (Option<i32>, String) {
+    let s = input.trim();
+    if let Some((first, rest)) = s.split_once(' ') {
+        if let Some(t) = parse_hhmm(first) {
+            return (Some(t), rest.trim().to_string());
+        }
+    }
+    (None, s.to_string())
+}
+
+fn clean_title(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(120).collect::<String>().trim().to_string()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Weather {
+    pub temp: f32,
+    pub rain_mm: f32,
+    pub code: u16,
+}
+
+pub fn weather_url(c: &City) -> String {
+    format!("https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,precipitation,weather_code&timezone=auto", c.lat, c.lon)
+}
+
+pub fn parse_weather(v: &serde_json::Value) -> Option<Weather> {
+    let cur = v.get("current")?;
+    let temp = cur.get("temperature_2m")?.as_f64()?;
+    (-80.0..70.0).contains(&temp).then(|| Weather {
+        temp: temp as f32,
+        rain_mm: cur.get("precipitation").and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 500.0) as f32,
+        code: cur.get("weather_code").and_then(|x| x.as_u64()).unwrap_or(0).min(99) as u16,
+    })
+}
+
+/// A short word for a WMO weather code.
+pub fn weather_word(code: u16, en: bool) -> &'static str {
+    let (e, i) = match code {
+        0 => ("Clear", "Cerah"),
+        1 | 2 => ("Partly cloudy", "Cerah berawan"),
+        3 => ("Cloudy", "Berawan"),
+        45 | 48 => ("Fog", "Berkabut"),
+        51..=57 => ("Drizzle", "Gerimis"),
+        61..=67 | 80..=82 => ("Rain", "Hujan"),
+        71..=77 | 85 | 86 => ("Snow", "Salju"),
+        95..=99 => ("Storm", "Badai petir"),
+        _ => ("Weather", "Cuaca"),
+    };
+    if en { e } else { i }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sunrise_and_sunset() {
+        // Reference values from the NOAA solar formulas, computed separately.
+        let Sun::Day { rise, set } = sun_times(city("jakarta"), 2026, 12, 27, 420) else { panic!() };
+        assert!((rise - (5 * 60 + 39)).abs() <= 2 && (set - (18 * 60 + 8)).abs() <= 2, "{} {}", hhmm(rise), hhmm(set));
+        // London on midsummer, British Summer Time: about 04:43 and 21:21.
+        let Sun::Day { rise, set } = sun_times(city("london"), 2026, 6, 21, 60) else { panic!() };
+        assert!((rise - (4 * 60 + 43)).abs() <= 3 && (set - (21 * 60 + 21)).abs() <= 3, "{} {}", hhmm(rise), hhmm(set));
+        let polar = City { key: "x", name: "x", lat: 78.2, lon: 15.6, tz: "", std_offset: 60 };
+        assert_eq!(sun_times(&polar, 2026, 12, 21, 60), Sun::AlwaysDown);
+        assert_eq!(sun_times(&polar, 2026, 6, 21, 120), Sun::AlwaysUp);
+        assert_eq!((offset_label(-420), offset_label(330)), ("-7h".to_string(), "+5h 30m".to_string()));
+    }
+
+    #[test]
+    fn todo_store() {
+        let mut s = DayStore::default();
+        s.roll("2026-12-27");
+        let a = s.add("  water plants ", true, None).unwrap();
+        let b = s.add("call", false, Some(540)).unwrap();
+        s.add("", false, None);
+        assert_eq!(s.todos.len(), 2);
+        assert_eq!(s.sorted()[0].id, b);
+        s.toggle(a);
+        s.toggle(b);
+        s.water = 3;
+        assert!(s.roll("2026-12-28"));
+        assert_eq!((s.todos.len(), s.todos[0].done, s.water), (1, false, 0));
+        assert_eq!(split_time("09:30 standup"), (Some(570), "standup".into()));
+        assert_eq!(split_time("buy milk"), (None, "buy milk".into()));
+        assert_eq!(parse_hhmm("24:00"), None);
+    }
+
+    #[test]
+    fn weather_parsing() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"current":{"temperature_2m":29.4,"precipitation":0.3,"weather_code":61}}"#).unwrap();
+        let w = parse_weather(&v).unwrap();
+        assert_eq!((w.code, weather_word(w.code, false)), (61, "Hujan"));
+    }
+}
