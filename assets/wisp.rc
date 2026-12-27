@@ -2,8 +2,8 @@
 1 ICON "wisp.ico"
 1 24 "wisp.manifest"
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,2,1,0
+PRODUCTVERSION 0,2,1,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -13,12 +13,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "gege010"
       VALUE "FileDescription", "Wisp"
-      VALUE "FileVersion", "0.2.0"
+      VALUE "FileVersion", "0.2.1"
       VALUE "InternalName", "wisp"
       VALUE "LegalCopyright", "Copyright (c) 2026 gege010. MIT License."
       VALUE "OriginalFilename", "wisp.exe"
       VALUE "ProductName", "Wisp"
-      VALUE "ProductVersion", "0.2.0"
+      VALUE "ProductVersion", "0.2.1"
     END
   END
   BLOCK "VarFileInfo"
