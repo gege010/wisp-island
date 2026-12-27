@@ -20,8 +20,11 @@ impl Layered {
         Self { dc: std::ptr::null_mut(), bmp: std::ptr::null_mut(), old: std::ptr::null_mut(), bits: std::ptr::null_mut(), w: 0, h: 0 }
     }
 
-    fn ensure(&mut self, w: i32, h: i32) -> bool {
-        if w <= self.w && h <= self.h && !self.bits.is_null() {
+    fn ensure(&mut self, w: i32, h: i32, shrink: bool) -> bool {
+        let fits = w <= self.w && h <= self.h && !self.bits.is_null();
+        // Give memory back once the island is small again.
+        let oversized = shrink && (self.w as i64 * self.h as i64) > 3 * (((w + 63) & !63) as i64 * ((h + 31) & !31) as i64);
+        if fits && !oversized {
             return true;
         }
         self.release();
@@ -65,9 +68,9 @@ impl Layered {
         self.h = 0;
     }
 
-    pub fn present(&mut self, hwnd: HWND, pm: &Pixmap, x: i32, y: i32) {
+    pub fn present(&mut self, hwnd: HWND, pm: &Pixmap, x: i32, y: i32, shrink: bool) {
         let (w, h) = (pm.width() as i32, pm.height() as i32);
-        if !self.ensure(w, h) {
+        if !self.ensure(w, h, shrink) {
             return;
         }
         unsafe {
@@ -104,12 +107,13 @@ impl Drop for Layered {
 }
 
 /// Paints an opaque pixmap into a normal window's client area.
-pub fn blit(hdc: HDC, pm: &Pixmap) {
+pub fn blit(hdc: HDC, mut pm: Pixmap) {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
-    let mut bgra = Vec::with_capacity(pm.data().len());
-    for px in pm.data().chunks_exact(4) {
-        bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    // Swap to BGRA in place instead of copying the whole window.
+    for px in pm.data_mut().chunks_exact_mut(4) {
+        px.swap(0, 2);
     }
+    let bgra = pm.data();
     unsafe {
         let mut bi: BITMAPINFO = std::mem::zeroed();
         bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;

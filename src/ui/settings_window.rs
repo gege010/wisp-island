@@ -39,7 +39,6 @@ pub enum WinAction {
     VoiceLanguage(String),
     TranslateTo(String),
     CopyMcp,
-    CopyStatusLine,
     PickCodex,
     Import,
     Export,
@@ -58,12 +57,13 @@ pub enum WinAction {
     TodoToggle(u64),
     TodoDelete(u64),
     InstallUpdate,
+    AgentConnect(crate::agents::Kind),
+    AgentDisconnect(crate::agents::Kind),
 }
 
 pub struct WinState {
     pub page: Page,
     pub hover: Option<(f32, f32)>,
-    pub exe: String,
     pub transfer_on: bool,
     pub transfer_url: String,
     pub voice_ready: bool,
@@ -75,11 +75,14 @@ pub struct WinState {
     /// The Today page edits the world clock instead of your city.
     pub world_mode: bool,
     pub todos: Vec<crate::day::Todo>,
+    pub agents: Vec<crate::agents::Agent>,
+    /// The codex.exe used for automatic quota reads.
+    pub codex: Option<String>,
 }
 
 impl Default for WinState {
     fn default() -> Self {
-        Self { page: Page::General, hover: None, exe: "C:\\Tools\\Wisp\\wisp.exe".into(), transfer_on: false, transfer_url: String::new(), voice_ready: false, update: None, note: String::new(), input: String::new(), input_daily: false, world_mode: false, todos: Vec::new() }
+        Self { page: Page::General, hover: None, transfer_on: false, transfer_url: String::new(), voice_ready: false, update: None, note: String::new(), input: String::new(), input_daily: false, world_mode: false, todos: Vec::new(), agents: Vec::new(), codex: None }
     }
 }
 
@@ -148,14 +151,6 @@ impl Ui<'_, '_> {
     fn heading(&mut self, s: &str, sub: &str, x: f32, y: f32) {
         self.c.text_ex(s, x, y + 30.0, 500.0, 24.0, Weight::Heavy, -0.02, L_INK, Align::Left, None);
         self.c.text(sub, x, y + 58.0, 560.0, 13.0, Weight::Regular, L_MUTED, Align::Left);
-    }
-    fn code(&mut self, x: f32, y: f32, w: f32, lines: &[&str]) -> f32 {
-        let h = 20.0 + lines.len() as f32 * 19.0;
-        self.c.rect(x, y, w, h, 12.0, L_CODE);
-        for (i, line) in lines.iter().enumerate() {
-            self.c.text(line, x + 16.0, y + 20.0 + i as f32 * 19.0, w - 32.0, 12.0, Weight::Medium, (226, 230, 224, 255), Align::Left);
-        }
-        h
     }
 }
 
@@ -327,33 +322,61 @@ fn phone(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
 }
 
 fn agent(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
+    use crate::agents::Kind;
     let en = c.en();
-    ui.heading("AI Agent", l(en, "Let coding agents report progress and quota to the island.", "Biarkan agent coding melaporkan progres dan kuota ke island."), x, 24.0);
-    let mut y = 108.0;
-    ui.c.text("MCP", x, y + 12.0, 200.0, 13.5, Weight::Bold, L_INK, Align::Left);
-    ui.button(x + w - 120.0, y - 4.0, 120.0, 32.0, l(en, "Copy config", "Salin konfigurasi"), true, WinAction::CopyMcp);
-    y += 36.0;
-    let exe = st.exe.replace('\\', "\\\\");
-    let line = format!("\"wisp\": {{ \"command\": \"{exe}\", \"args\": [\"--mcp\"] }}");
-    let h = ui.code(x, y, w, &[r#"{ "mcpServers": {"#, &format!("    {line}"), "} }"]);
-    y += h + 10.0;
-    ui.c.text(l(en, "Tools: drop file, note, live activity, banner, report usage, read usage.", "Alat: kirim file, catatan, aktivitas live, banner, lapor kuota, baca kuota."), x, y + 8.0, w, 12.0, Weight::Regular, L_MUTED, Align::Left);
-    y += 34.0;
-    ui.c.text(l(en, "Claude Code status line", "Status line Claude Code"), x, y + 12.0, 300.0, 13.5, Weight::Bold, L_INK, Align::Left);
-    ui.button(x + w - 120.0, y - 4.0, 120.0, 32.0, l(en, "Copy", "Salin"), false, WinAction::CopyStatusLine);
-    y += 36.0;
-    let sl = format!(r#""statusLine": {{ "type": "command", "command": "{} --usage claude" }}"#, st.exe.replace('\\', "/"));
-    let h = ui.code(x, y, w, &[&sl]);
-    y += h + 10.0;
-    ui.c.text(l(en, "Prints a short quota line in your terminal and updates Agent Pulse.", "Mencetak baris kuota singkat di terminal dan memperbarui Agent Pulse."), x, y + 8.0, w, 12.0, Weight::Regular, L_MUTED, Align::Left);
-    y += 34.0;
-    ui.card(x, y, w, 64.0);
-    ui.c.text(l(en, "Warn me below", "Ingatkan di bawah"), x + 18.0, y + 24.0, 200.0, 13.5, Weight::Semibold, L_INK, Align::Left);
-    ui.c.text(l(en, "Banner when a window drops this low", "Banner saat sisa kuota serendah ini"), x + 18.0, y + 42.0, 260.0, 11.5, Weight::Regular, L_MUTED, Align::Left);
+    ui.heading("AI Agent", l(en, "Wisp finds the coding agents on this PC. Connect one to give it Wisp's tools.", "Wisp mencari agent coding di PC ini. Sambungkan agar agent bisa memakai alat Wisp."), x, 24.0);
+    let y = 104.0;
+    let rows = st.agents.len().max(1) as f32;
+    ui.card(x, y, w, rows * 54.0);
+    for (i, a) in st.agents.iter().enumerate() {
+        let ry = y + i as f32 * 54.0;
+        if i > 0 {
+            ui.c.rect(x + 18.0, ry, w - 36.0, 1.0, 0.0, L_DIVIDER);
+        }
+        let dot = if !a.found { L_FAINT } else if a.mcp { MINT_DEEP } else { (214, 160, 60, 255) };
+        ui.c.circle(x + 24.0, ry + 27.0, 4.0, dot);
+        ui.c.text(a.kind.name(), x + 38.0, ry + 20.0, 220.0, 13.5, Weight::Semibold, if a.found { L_INK } else { L_FAINT }, Align::Left);
+        let sub = if !a.found {
+            l(en, "Not found on this PC", "Tidak ditemukan di PC ini").to_string()
+        } else {
+            let mut parts = vec![if a.mcp { l(en, "Wisp tools on", "Alat Wisp aktif") } else { l(en, "Not connected", "Belum tersambung") }];
+            if a.kind == Kind::ClaudeCode {
+                parts.push(match (a.status_line, a.foreign_status) {
+                    (Some(true), _) => l(en, "quota in Agent Pulse", "kuota tampil di Agent Pulse"),
+                    (_, true) => l(en, "has its own status line", "punya status line sendiri"),
+                    _ => l(en, "quota not shared yet", "kuota belum dibagikan"),
+                });
+            }
+            if a.kind == Kind::Codex {
+                parts.push(if st.codex.is_some() && c.codex_auto { l(en, "quota read automatically", "kuota dibaca otomatis") } else { l(en, "quota not read", "kuota tidak dibaca") });
+            }
+            parts.join(" · ")
+        };
+        ui.c.text(&sub, x + 38.0, ry + 37.0, w - 200.0, 11.5, Weight::Regular, L_MUTED, Align::Left);
+        if a.found {
+            let full = a.mcp && (a.kind != Kind::ClaudeCode || a.status_line == Some(true) || a.foreign_status);
+            if full {
+                ui.button(x + w - 118.0, ry + 11.0, 100.0, 32.0, l(en, "Disconnect", "Lepas"), false, WinAction::AgentDisconnect(a.kind));
+            } else {
+                ui.button(x + w - 118.0, ry + 11.0, 100.0, 32.0, l(en, "Connect", "Sambungkan"), true, WinAction::AgentConnect(a.kind));
+            }
+        }
+    }
+    let y2 = y + rows * 54.0 + 14.0;
+    ui.card(x, y2, w, 108.0);
+    ui.toggle_row(x, y2, w, l(en, "Read Codex quota automatically", "Baca kuota Codex otomatis"), &match &st.codex {
+        Some(p) => format!("{} {}", l(en, "Every 15 minutes, with", "Tiap 15 menit, dengan"), p),
+        None => l(en, "codex.exe was not found; choose it below", "codex.exe tidak ditemukan; pilih di bawah").to_string(),
+    }, c.codex_auto, Setting::CodexAuto, true);
+    ui.c.rect(x + 18.0, y2 + 54.0, w - 36.0, 1.0, 0.0, L_DIVIDER);
+    ui.c.text(l(en, "Warn me below", "Ingatkan di bawah"), x + 18.0, y2 + 74.0, 200.0, 13.5, Weight::Semibold, L_INK, Align::Left);
+    ui.c.text(l(en, "Banner when a window drops this low", "Banner saat sisa kuota serendah ini"), x + 18.0, y2 + 91.0, 260.0, 11.5, Weight::Regular, L_MUTED, Align::Left);
     let opts: Vec<(String, bool, WinAction)> = [10u8, 15, 25].iter().map(|p| (format!("{p}%"), c.pulse_alert == *p, WinAction::Alert(*p))).collect();
     let refs: Vec<(&str, bool, WinAction)> = opts.iter().map(|(a, b, c)| (a.as_str(), *b, c.clone())).collect();
-    ui.segmented(x + w - 200.0, y + 16.0, 182.0, &refs);
-    ui.button(x, y + 78.0, 170.0, 34.0, l(en, "Choose codex.exe…", "Pilih codex.exe…"), false, WinAction::PickCodex);
+    ui.segmented(x + w - 200.0, y2 + 65.0, 182.0, &refs);
+    let by = y2 + 122.0;
+    ui.button(x, by, 170.0, 34.0, l(en, "Choose codex.exe…", "Pilih codex.exe…"), false, WinAction::PickCodex);
+    ui.button(x + 180.0, by, 190.0, 34.0, l(en, "Copy MCP config", "Salin konfigurasi MCP"), false, WinAction::CopyMcp);
 }
 
 fn voice(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
@@ -541,6 +564,12 @@ pub fn preview(dir: &Path, text: &mut Text) -> std::io::Result<()> {
             let t = |id, title: &str, done, daily, at| crate::day::Todo { id, title: title.into(), done, daily, at };
             st.input = "17:00 Pick up the".into();
             st.todos = vec![t(2, "Send the slides to Rani", false, false, Some(900)), t(1, "Stretch and refill water", false, true, None), t(3, "Morning walk", true, true, Some(360))];
+        }
+        if *page == Page::Agent {
+            use crate::agents::{Agent, Kind};
+            let a = |kind, found, mcp, status_line| Agent { kind, found, mcp, status_line, foreign_status: false };
+            st.agents = vec![a(Kind::ClaudeCode, true, true, Some(true)), a(Kind::Codex, true, false, None), a(Kind::Gemini, false, false, None), a(Kind::Cursor, true, true, None), a(Kind::ClaudeDesktop, false, false, None)];
+            st.codex = Some("C:\\Users\\you\\AppData\\Roaming\\npm\\codex.exe".into());
         }
         if *page == Page::Phone {
             st.transfer_on = true;

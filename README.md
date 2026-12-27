@@ -10,8 +10,9 @@ Island kecil di bagian atas layar Windows: musik dengan lirik, matahari terbit d
 
 - **Musik**: judul, artis dan sampul dari aplikasi apa pun yang memakai kontrol media Windows (Spotify, browser, dan lainnya). Lirik tersinkron dari LRCLIB dengan NetEase sebagai cadangan, terjemahan baris per baris, geser waktu lirik 0,3 detik per lagu, seek dengan klik pada progress bar.
 - **Hari ini**: jalur matahari hari ini dengan jam terbit, terbenam, dan sisa siang untuk 24 kota di seluruh dunia (dihitung di komputer sendiri), jam dunia sampai 3 kota dengan selisih waktunya, cuaca dari Open-Meteo, hitungan gelas air dengan pengingat, pengingat istirahat mata, dan to-do dengan jam pengingat atau berulang tiap hari. To-do bisa ditambah dari jendela pengaturan, perintah `wisp todo`, atau agent lewat MCP.
-- **Agent Pulse**: sisa kuota Claude Code, Codex, atau sumber lain. Status line Claude Code (`wisp --usage claude`), sinkron sekali dengan `codex.exe`, peringatan saat kuota di bawah batas yang kamu pilih, dan bisa disematkan di island saat diam.
-- **MCP untuk agent**: 8 alat (kirim file, kirim catatan, aktivitas live dengan progress, banner, tambah to-do, lapor kuota, baca kuota). Konfigurasi bisa disalin dari jendela pengaturan.
+- **Agent otomatis**: Wisp mencari Claude Code, Codex, Gemini CLI, Cursor, dan Claude Desktop di PC-mu dan menampilkannya di Pengaturan > AI Agent. Satu klik Sambungkan menambahkan server MCP Wisp ke agent itu, setelah menjelaskan apa yang berubah. File konfigurasinya dicadangkan dulu (`.wisp-backup`), dan Lepas membatalkannya. Wisp tidak pernah membaca file login.
+- **Agent Pulse**: sisa kuota Claude Code (lewat status line yang dipasang saat menyambungkan), Codex (dibaca otomatis tiap 15 menit dari `codex.exe` yang ditemukan), atau sumber lain, dengan peringatan saat kuota di bawah batas yang kamu pilih.
+- **MCP untuk agent**: 8 alat (kirim file, kirim catatan, aktivitas live dengan progress, banner, tambah to-do, lapor kuota, baca kuota).
 - **Transfer HP**: pindai QR, lalu kirim file dan catatan dua arah lewat Wi-Fi yang sama. Ada mode offline yang membuat hotspot sendiri. Server hanya menerima tautan dengan kunci acak dan berhenti saat dimatikan.
 - **Timer fokus**: 15, 25, 45 atau 50 menit dengan istirahat otomatis.
 - **Sistem**: CPU, RAM, ping, baterai, pilih output suara, mute mikrofon, tangkapan layar, kunci, tidur. CPU dan RAM juga bisa tampil di samping jam.
@@ -56,7 +57,7 @@ wisp --uninstall           hapus salinan yang terpasang
 
 Pintasan: Alt+Shift+W menampilkan atau menyembunyikan island, Alt+Shift+Space untuk ketik suara bila diaktifkan. Klik kanan island atau ikon tray untuk menu.
 
-Status line Claude Code di `~/.claude/settings.json`:
+Kalau ingin memasang status line Claude Code sendiri, tanpa tombol Sambungkan, tambahkan ini ke `~/.claude/settings.json`:
 
 ```json
 "statusLine": { "type": "command", "command": "C:/Tools/Wisp/wisp.exe --usage claude" }

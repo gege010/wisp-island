@@ -55,17 +55,38 @@ const INK_TOP: Color = (26, 28, 33, 255);
 const INK_BOTTOM: Color = (6, 7, 9, 255);
 
 pub fn render(m: &Island, text: &mut Text, scale: f32) -> Frame {
+    render_into(m, text, scale, (0.0, 0.0), None)
+}
+
+/// The frame size (logical) a given island size needs.
+pub fn frame_size(m: &Island, w: f32, h: f32) -> (f32, f32) {
+    let top = if m.cfg.shape == Shape::Notch { 0.0 } else { 8.0 };
+    (w + SHADOW_PAD * 2.0, top + h + SHADOW_PAD + 6.0)
+}
+
+/// Draws into a frame at least `min` (logical) in size, with the island
+/// centred, reusing `recycled`'s memory. A fixed frame during a morph spares
+/// the window from being resized on every frame.
+pub fn render_into(m: &Island, text: &mut Text, scale: f32, min: (f32, f32), recycled: Option<Pixmap>) -> Frame {
     let w = m.shape.w.value.max(20.0);
     let h = m.shape.h.value.max(8.0);
     let notch = m.cfg.shape == Shape::Notch;
     let top = if notch { 0.0 } else { 8.0 };
-    let fw = w + SHADOW_PAD * 2.0;
-    let fh = top + h + SHADOW_PAD + 6.0;
-    let pw = (fw * scale).ceil() as u32;
-    let ph = (fh * scale).ceil() as u32;
-    let mut pm = Pixmap::new(pw.max(1), ph.max(1)).unwrap();
+    let (fw0, fh0) = frame_size(m, w, h);
+    let (fw, fh) = (fw0.max(min.0), fh0.max(min.1));
+    let pw = ((fw * scale).ceil() as u32).max(1);
+    let ph = ((fh * scale).ceil() as u32).max(1);
+    let mut pm = match recycled {
+        Some(old) => {
+            let mut data = old.take();
+            data.clear();
+            data.resize((pw * ph * 4) as usize, 0);
+            Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(pw, ph).unwrap()).unwrap()
+        }
+        None => Pixmap::new(pw, ph).unwrap(),
+    };
     let mut hits = Vec::new();
-    let x = SHADOW_PAD;
+    let x = SHADOW_PAD + ((fw - fw0) / 2.0 * scale).round() / scale;
     let body = Hit { x, y: top, w, h };
     {
         let mut c = Canvas::new(&mut pm, scale, text);

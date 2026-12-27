@@ -2,6 +2,7 @@
 #![cfg_attr(not(windows), allow(dead_code))] // the Linux build only renders previews and runs tests
 
 mod agent;
+mod agents;
 mod anim;
 mod bench;
 mod cli;

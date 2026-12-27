@@ -51,6 +51,8 @@ pub struct Settings {
     pub eye_minutes: u32,
     pub water_goal: u8,
     pub sys_pill: bool,
+    /// Read Codex's quota from the codex.exe found on this PC, every 15 minutes.
+    pub codex_auto: bool,
 }
 
 impl Default for Settings {
@@ -91,6 +93,7 @@ impl Default for Settings {
             eye_minutes: 0,
             water_goal: 8,
             sys_pill: false,
+            codex_auto: true,
         }
     }
 }

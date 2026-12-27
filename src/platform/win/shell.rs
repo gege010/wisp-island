@@ -118,7 +118,8 @@ pub fn set_autostart(on: bool, exe: &Path) -> bool {
     unsafe {
         let mut key: HKEY = std::ptr::null_mut();
         let path = wide(RUN_KEY);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 {
+        // The Run key can be missing on a fresh account; create it then.
+        if RegCreateKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, std::ptr::null(), 0, KEY_SET_VALUE, std::ptr::null(), &mut key, std::ptr::null_mut()) != 0 {
             return false;
         }
         let name = wide("Wisp");

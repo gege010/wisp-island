@@ -216,6 +216,7 @@ pub enum Setting {
     Monitor,
     Weather,
     SysPill,
+    CodexAuto,
 }
 
 /// Something the user clicked.
@@ -768,6 +769,7 @@ impl Island {
                     Setting::Voice => c.voice = !c.voice,
                     Setting::Weather => c.weather = !c.weather,
                     Setting::SysPill => c.sys_pill = !c.sys_pill,
+                    Setting::CodexAuto => c.codex_auto = !c.codex_auto,
                     Setting::Autostart => {
                         c.autostart = !c.autostart;
                         fx.push(Effect::ApplyAutostart(c.autostart));

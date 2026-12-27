@@ -118,6 +118,7 @@ enum Job {
 /// Something that must run after the app borrow is released, because it
 /// starts a nested message loop (menus and file dialogs).
 enum Deferred {
+    AgentConnect(crate::agents::Kind),
     TrayMenu,
     PickShelfFile,
     PickCodex,
@@ -162,6 +163,10 @@ struct App {
     brightness_seen: bool,
     last_stats: f64,
     selftest: Option<selftest::SelfTest>,
+    morph_box: (f32, f32),
+    codex_synced: f64,
+    started: f64,
+    spare: Option<tiny_skia::Pixmap>,
     day: crate::day::DayStore,
     last_minute: i32,
     water_at: f64,
@@ -248,7 +253,7 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         surface: surface::Layered::new(),
         hwnd,
         settings: std::ptr::null_mut(),
-        win: WinState { exe: util::exe_path().display().to_string(), ..Default::default() },
+        win: WinState::default(),
         win_hits: Vec::new(),
         win_scale: 1.0,
         hits: Vec::new(),
@@ -273,6 +278,10 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         brightness_seen: false,
         last_stats: -10.0,
         selftest: selftest::SelfTest::from_env(),
+        morph_box: (0.0, 0.0),
+        codex_synced: -10_000.0,
+        started: clock(),
+        spare: None,
         day: crate::day::DayStore::load(&dir),
         last_minute: -1,
         water_at: 0.0,
@@ -455,8 +464,19 @@ impl App {
             self.island.voice = Voice::Listening { level: self.voice.level(), since };
         }
         let mon = self.mon;
+        // While the shape moves, draw into one fixed frame that fits every
+        // step of the move, so the window is not resized on each frame.
+        let morph = self.island.morphing();
+        if morph {
+            let (tw, th, _) = self.island.target_size();
+            let cur = render::frame_size(&self.island, self.island.shape.w.value, self.island.shape.h.value);
+            let tgt = render::frame_size(&self.island, tw, th);
+            self.morph_box = (self.morph_box.0.max(cur.0).max(tgt.0), self.morph_box.1.max(cur.1).max(tgt.1));
+        } else {
+            self.morph_box = (0.0, 0.0);
+        }
         let t0 = clock();
-        let f = render::render(&self.island, &mut self.text, self.scale);
+        let f = render::render_into(&self.island, &mut self.text, self.scale, self.morph_box, self.spare.take());
         let t1 = clock();
         let w = f.pm.width() as i32;
         let x = mon.left + ((mon.right - mon.left) - w) / 2;
@@ -464,9 +484,14 @@ impl App {
         self.frame_pos = (x, y);
         self.hits = f.hits;
         self.body = f.body;
-        self.surface.present(self.hwnd, &f.pm, x, y);
+        self.surface.present(self.hwnd, &f.pm, x, y, !morph);
         if let Some(st) = &mut self.selftest {
             st.frame((t1 - t0) * 1000.0, (clock() - t1) * 1000.0, t0);
+        }
+        // Keep the buffer for the next frame, except once the island has
+        // settled small again, so a closed island holds no large buffer.
+        if morph || self.island.expanded {
+            self.spare = Some(f.pm);
         }
     }
 
@@ -1119,8 +1144,54 @@ impl App {
         self.island.lyrics.loading = false;
     }
 
+    fn refresh_agents(&mut self) {
+        if let Some(h) = crate::agents::Home::from_env() {
+            self.win.agents = crate::agents::detect(&h);
+        }
+        self.win.codex = self.codex_path().map(|p| p.display().to_string());
+    }
+
+    /// Connects an agent after the person agreed to the described change.
+    fn agent_connect(&mut self, k: crate::agents::Kind) -> Result<String, String> {
+        use crate::agents::{self as ag, Kind};
+        let h = ag::Home::from_env().ok_or("No user folder")?;
+        let exe = util::exe_path().display().to_string();
+        let en = self.island.en();
+        let mut notes = Vec::new();
+        if k == Kind::ClaudeCode {
+            let agent = ag::detect(&h).into_iter().find(|a| a.kind == k);
+            if !agent.as_ref().is_some_and(|a| a.mcp) {
+                run_hidden("claude", &ag::claude_cli_args(true, &exe))
+                    .map_err(|e| format!("{} {e}", l(en, "Claude Code's command did not run:", "Perintah Claude Code gagal:")))?;
+            }
+            match ag::connect_status_line(&h, &exe) {
+                Ok(_) => {}
+                Err(e) => notes.push(e),
+            }
+        } else if let Some(b) = ag::connect_file(k, &h, &exe)? {
+            notes.push(format!("{} {}", l(en, "Backup:", "Cadangan:"), b.display()));
+        }
+        Ok(notes.join("\n"))
+    }
+
+    fn agent_disconnect(&mut self, k: crate::agents::Kind) -> Result<(), String> {
+        use crate::agents::{self as ag, Kind};
+        let h = ag::Home::from_env().ok_or("No user folder")?;
+        if k == Kind::ClaudeCode {
+            let _ = ag::disconnect_status_line(&h);
+            run_hidden("claude", &ag::claude_cli_args(false, ""))
+        } else {
+            ag::disconnect_file(k, &h)
+        }
+    }
+
+    /// The codex.exe the person chose, or else one found on this PC.
     fn codex_path(&self) -> Option<PathBuf> {
-        std::fs::read_to_string(self.dir.join("codex-path.txt")).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_file())
+        std::fs::read_to_string(self.dir.join("codex-path.txt"))
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| p.is_file())
+            .or_else(|| crate::agents::Home::from_env().and_then(|h| crate::agents::find_codex(&h, std::env::var_os("PATH").as_deref())))
     }
 
     fn sync_codex(&mut self, exe: PathBuf) {
@@ -1174,6 +1245,14 @@ impl App {
             self.island.peek = peek;
             dirty = true;
         }
+        let agent_tab = self.island.expanded && self.island.tab == Tab::Agent;
+        let due = if agent_tab { 120.0 } else { 900.0 };
+        if self.island.cfg.codex_auto && !self.island.pulse_syncing && now - self.codex_synced > due && now - self.started > 20.0 {
+            self.codex_synced = now;
+            if let Some(exe) = self.codex_path() {
+                self.sync_codex(exe);
+            }
+        }
         let pill = self.island.cfg.sys_pill && self.visible && self.island.compact() == Compact::Idle;
         if (pill || self.island.expanded && self.island.tab == Tab::Controls) && now - self.last_stats > 1.5 {
             self.read_stats();
@@ -1199,7 +1278,12 @@ impl App {
         let en = self.island.en();
         let mut d = None;
         match a {
-            WinAction::Page(p) => self.win.page = p,
+            WinAction::Page(p) => {
+                self.win.page = p;
+                if p == sw::Page::Agent {
+                    self.refresh_agents();
+                }
+            }
             WinAction::Toggle(s) => {
                 let fx = self.island.handle(Action::Toggle(s));
                 d = self.run(fx);
@@ -1231,11 +1315,6 @@ impl App {
             WinAction::CopyMcp => {
                 util::set_clipboard_text(self.settings, &crate::agent::mcp_config(&util::exe_path().display().to_string()));
                 self.flash(l(en, "MCP config copied", "Konfigurasi MCP disalin"));
-            }
-            WinAction::CopyStatusLine => {
-                let exe = util::exe_path().display().to_string().replace('\\', "/");
-                util::set_clipboard_text(self.settings, &format!(r#""statusLine": {{ "type": "command", "command": "{exe} --usage claude" }}"#));
-                self.flash(l(en, "Status line copied", "Status line disalin"));
             }
             WinAction::PickCodex => d = Some(Deferred::PickCodex),
             WinAction::Import => d = Some(Deferred::Import),
@@ -1289,6 +1368,15 @@ impl App {
                 self.island.cfg.eye_minutes = m;
                 self.eye_at = clock();
                 self.save();
+            }
+            WinAction::AgentConnect(k) => d = Some(Deferred::AgentConnect(k)),
+            WinAction::AgentDisconnect(k) => {
+                let msg = match self.agent_disconnect(k) {
+                    Ok(()) => format!("{} {}", k.name(), l(en, "disconnected", "dilepas")),
+                    Err(e) => e,
+                };
+                self.refresh_agents();
+                self.flash(&msg);
             }
             WinAction::InstallUpdate => match self.update_asset.clone() {
                 Some(url) => {
@@ -1361,6 +1449,32 @@ fn install_update(url: &str) -> Result<PathBuf, String> {
     Ok(exe)
 }
 
+/// Runs an agent's own command line tool without a console window.
+fn run_hidden(tool: &str, args: &[String]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let mut line = String::from(tool);
+    for a in args {
+        if a.contains(' ') || a.is_empty() {
+            line.push_str(&format!(" \"{a}\""));
+        } else {
+            line.push(' ');
+            line.push_str(a);
+        }
+    }
+    let out = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c"])
+        .raw_arg(&line)
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).lines().chain(String::from_utf8_lossy(&out.stdout).lines()).next().unwrap_or("").to_string();
+        Err(if msg.is_empty() { format!("{tool} exited with {}", out.status) } else { msg })
+    }
+}
+
 /// True when version `a` is newer than `b` (numeric dotted compare).
 fn newer(a: &str, b: &str) -> bool {
     let p = |s: &str| s.split(['.', '-']).take(3).map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
@@ -1396,6 +1510,32 @@ fn run_deferred(d: Deferred) {
                 }
                 4 => unsafe { PostQuitMessage(0) },
                 _ => {}
+            }
+        }
+        Deferred::AgentConnect(k) => {
+            let (h, what) = (crate::agents::Home::from_env(), k.name());
+            let desc = h.as_ref().map(|h| crate::agents::describe(k, h)).unwrap_or_default();
+            let text = if en {
+                format!("Connect {what} to Wisp?\n\n{desc}\n\nYou can undo this any time with Disconnect. Wisp never reads sign-in files.")
+            } else {
+                format!("Sambungkan {what} ke Wisp?\n\n{desc}\n\nBisa dibatalkan kapan saja dengan Lepas. Wisp tidak pernah membaca file login.")
+            };
+            let (t, title) = (wide(&text), wide("Wisp"));
+            let yes = unsafe { MessageBoxW(hwnd, t.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) } == IDYES;
+            if yes {
+                with_app(|a| {
+                    let en = a.island.en();
+                    let r = a.agent_connect(k);
+                    a.refresh_agents();
+                    match r {
+                        Ok(note) if note.is_empty() => a.flash(&format!("{what} {}", l(en, "connected", "tersambung"))),
+                        Ok(note) => {
+                            a.flash(&format!("{what} {}", l(en, "connected", "tersambung")));
+                            a.win.note = format!("{what} {}. {}", l(en, "connected", "tersambung"), note.lines().next().unwrap_or(""));
+                        }
+                        Err(e) => a.flash(&e),
+                    }
+                });
             }
         }
         Deferred::PickShelfFile => {
@@ -1720,7 +1860,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPA
                 with_app(|a| {
                     let (pm, hits) = sw::render(&a.island.cfg, &a.win, &mut a.text, a.win_scale);
                     a.win_hits = hits;
-                    surface::blit(dc, &pm);
+                    surface::blit(dc, pm);
                 });
                 EndPaint(hwnd, &ps);
             }

@@ -33,4 +33,3 @@ pub const L_BORDER: Color = (228, 228, 221, 255);
 pub const L_DIVIDER: Color = (239, 239, 233, 255);
 pub const L_TROUGH: Color = (234, 234, 228, 255);
 pub const L_HOVER: Color = (250, 250, 247, 255);
-pub const L_CODE: Color = (26, 26, 25, 255);
