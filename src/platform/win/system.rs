@@ -62,6 +62,20 @@ pub fn memory() -> Memory {
 }
 
 /// Private memory of this process in MB (what Task Manager calls "Memory").
+/// Private bytes and working set of this process, in MB.
+pub fn memory_counters() -> (f32, f32) {
+    unsafe {
+        let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb) != 0 {
+            let mb = 1024.0 * 1024.0;
+            (c.PrivateUsage as f32 / mb, c.WorkingSetSize as f32 / mb)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+}
+
 pub fn own_mb() -> f32 {
     unsafe {
         let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
@@ -71,13 +85,6 @@ pub fn own_mb() -> f32 {
         } else {
             0.0
         }
-    }
-}
-
-/// Gives unused pages back to Windows after a burst of work.
-pub fn trim_working_set() {
-    unsafe {
-        EmptyWorkingSet(GetCurrentProcess());
     }
 }
 

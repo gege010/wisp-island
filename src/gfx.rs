@@ -30,12 +30,18 @@ fn paint(c: Color) -> Paint<'static> {
 }
 
 pub fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    push_rrect(&mut pb, x, y, w, h, r);
+    pb.finish()
+}
+
+/// Adds a rounded rectangle contour to a path being built.
+pub fn push_rrect(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
     if w <= 0.0 || h <= 0.0 {
-        return None;
+        return;
     }
     let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
     let k = 0.5523 * r;
-    let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
     pb.line_to(x + w - r, y);
     pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
@@ -46,7 +52,6 @@ pub fn rrect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::P
     pb.line_to(x, y + r);
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
-    pb.finish()
 }
 
 /// An RGBA picture ready to draw (premultiplied inside a pixmap).
@@ -224,13 +229,26 @@ impl<'a> Canvas<'a> {
     }
 
     /// Soft drop shadow made of stacked translucent rounded rectangles.
+    /// Soft drop shadow: stacked translucent layers, each filled only where it
+    /// sticks out from under the shape (even-odd with the shape as a hole).
+    /// The island body is opaque, so the result looks the same as full layers
+    /// at a fraction of the fill cost.
     pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32, strength: f32) {
         let layers = 7;
         for i in (1..=layers).rev() {
             let t = i as f32 / layers as f32;
             let grow = spread * t;
             let a = (strength * (1.0 - t).powf(1.6) * 60.0 / layers as f32 * 2.2).min(255.0) as u8;
-            self.rect(x - grow, y - grow * 0.55 + spread * 0.35, w + grow * 2.0, h + grow * 2.0, r + grow, (0, 0, 0, a));
+            if a == 0 {
+                continue;
+            }
+            let mut pb = PathBuilder::new();
+            push_rrect(&mut pb, x - grow, y - grow * 0.55 + spread * 0.35, w + grow * 2.0, h + grow * 2.0, r + grow);
+            // The hole stays inside the (squircle) body, so no wedge shows at corners.
+            push_rrect(&mut pb, x + 1.5, y + 1.5, w - 3.0, h - 3.0, r * 1.45);
+            if let Some(p) = pb.finish() {
+                self.pm.fill_path(&p, &paint((0, 0, 0, a)), FillRule::EvenOdd, self.t(), None);
+            }
         }
     }
 

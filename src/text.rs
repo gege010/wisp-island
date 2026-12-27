@@ -121,12 +121,6 @@ impl Text {
         }
     }
 
-    /// Drops cached glyph bitmaps, for example when the island goes idle.
-    pub fn trim(&mut self) {
-        self.cache.clear();
-        self.cache.shrink_to(64);
-    }
-
     fn glyph(&mut self, ch: char, px: f32, weight: Weight) -> &Cached {
         let key = Key { ch, weight: weight as u16, px4: (px * 4.0).round() as u32 };
         if !self.cache.contains_key(&key) {

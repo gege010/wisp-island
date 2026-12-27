@@ -60,6 +60,7 @@ pub struct Args {
     pub relaunch: bool,
     pub data_dir: Option<PathBuf>,
     pub render_preview: Option<PathBuf>,
+    pub bench_render: Option<f32>,
     pub install: bool,
     pub uninstall: bool,
     pub quiet: bool,
@@ -125,6 +126,14 @@ pub fn parse(raw: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> 
             "--settings" => args.settings = flag_only(&inline)?,
             "--background" => args.background = flag_only(&inline)?,
             "--relaunch" => args.relaunch = flag_only(&inline)?,
+            "--bench-render" => {
+                let v = match inline {
+                    Some(v) => Some(v),
+                    None if inp.peek().is_some_and(|n| !n.starts_with('-')) => inp.next(),
+                    None => None,
+                };
+                args.bench_render = Some(v.and_then(|v| v.parse().ok()).unwrap_or(1.0));
+            }
             "--install" => args.install = flag_only(&inline)?,
             "--uninstall" => args.uninstall = flag_only(&inline)?,
             "--quiet" => args.quiet = flag_only(&inline)?,

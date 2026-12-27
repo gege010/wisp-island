@@ -578,6 +578,11 @@ impl Island {
     }
 
     /// Whether the host must keep drawing frames without new events.
+    /// True while the island's shape is still moving (open, close, resize).
+    pub fn morphing(&self) -> bool {
+        !(self.shape.w.settled() && self.shape.h.settled() && self.shape.r.settled() && self.shape.content.settled() && self.lyric_anim.settled())
+    }
+
     pub fn animating(&self) -> bool {
         !(self.shape.w.settled() && self.shape.h.settled() && self.shape.content.settled() && self.lyric_anim.settled())
             || matches!(self.voice, Voice::Listening { .. } | Voice::Transcribing | Voice::Preparing(_))

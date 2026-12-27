@@ -70,6 +70,13 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The renderer's inner loops need full optimisation; size matters less there.
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

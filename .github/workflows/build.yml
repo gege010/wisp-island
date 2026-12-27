@@ -18,6 +18,14 @@ jobs:
       - run: cargo build --release
       - name: Smoke test the CLI and MCP server
         run: python tests/smoke.py target/release/wisp.exe
+      - name: Render timings
+        run: |
+          target/release/wisp.exe --bench-render 1
+          target/release/wisp.exe --bench-render 1.5
+          target/release/wisp.exe --bench-render 2
+      - name: Frame times and memory of the running island
+        shell: pwsh
+        run: ./tests/selftest.ps1 target/release/wisp.exe
       - name: Idle memory and CPU of the running island
         shell: pwsh
         run: ./tests/idle.ps1 target/release/wisp.exe

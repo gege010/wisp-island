@@ -23,7 +23,11 @@ pub fn is_setup_exe() -> bool {
 }
 
 pub fn install_dir() -> Option<PathBuf> {
-    known_folder(&FOLDERID_UserProgramFiles).map(|p| p.join("Wisp"))
+    // The per-user programs folder may not exist yet on a fresh account, and
+    // then the known-folder lookup fails; fall back to its usual place.
+    known_folder(&FOLDERID_UserProgramFiles)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Programs")))
+        .map(|p| p.join("Wisp"))
 }
 
 fn shortcut_path() -> Option<PathBuf> {

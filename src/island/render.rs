@@ -97,24 +97,42 @@ fn draw_body(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, notch: bool
     let mut pb = PathBuilder::new();
     squircle(&mut pb, x, y, w, h, r, notch);
     let Some(path) = pb.finish() else { return };
-    let stops = vec![
-        tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(INK_TOP.0, INK_TOP.1, INK_TOP.2, 255)),
-        tiny_skia::GradientStop::new(0.55, tiny_skia::Color::from_rgba8(12, 13, 16, 255)),
-        tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(INK_BOTTOM.0, INK_BOTTOM.1, INK_BOTTOM.2, 255)),
-    ];
+    // Opaque ink fill (fast), then a soft lift of light at the top made of a
+    // few stacked translucent bands, instead of a full-height gradient shader.
     let mut paint = tiny_skia::Paint::default();
     paint.anti_alias = true;
-    if let Some(sh) = tiny_skia::LinearGradient::new(
-        tiny_skia::Point::from_xy(0.0, y),
-        tiny_skia::Point::from_xy(0.0, y + h.max(40.0)),
-        stops,
-        tiny_skia::SpreadMode::Pad,
-        tiny_skia::Transform::identity(),
-    ) {
-        paint.shader = sh;
-    }
+    paint.set_color_rgba8(INK_BOTTOM.0 + 5, INK_BOTTOM.1 + 5, INK_BOTTOM.2 + 6, 255);
     let t = tiny_skia::Transform::from_scale(s, s);
     c.pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, t, None);
+    // Light lifts the top of the ink: the top corner zone is filled flat with
+    // the top colour (its own corners match the body), and the rows below it,
+    // which are full width, get a gradient as a plain rectangle. Both are
+    // opaque and cover a small part of the body, so this stays cheap.
+    let lift = (h * 0.6).clamp(12.0, 130.0);
+    let zone = (2.6 * r).min(lift);
+    let mut pb = PathBuilder::new();
+    squircle(&mut pb, x, y, w, zone.max(2.0 * r.min(h / 2.0)).min(h), r, notch);
+    if let Some(top) = pb.finish() {
+        let mut p = tiny_skia::Paint::default();
+        p.anti_alias = true;
+        p.set_color_rgba8(INK_TOP.0, INK_TOP.1, INK_TOP.2, 255);
+        c.pm.fill_path(&top, &p, tiny_skia::FillRule::Winding, t, None);
+    }
+    let gy = y + (1.3 * r).min(h / 2.0);
+    if lift > gy - y + 2.0 {
+        let stops = vec![
+            tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(INK_TOP.0, INK_TOP.1, INK_TOP.2, 255)),
+            tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(INK_BOTTOM.0 + 5, INK_BOTTOM.1 + 5, INK_BOTTOM.2 + 6, 255)),
+        ];
+        if let (Some(sh), Some(rect)) = (
+            tiny_skia::LinearGradient::new(tiny_skia::Point::from_xy(0.0, gy.max(y + zone * 0.5)), tiny_skia::Point::from_xy(0.0, y + lift), stops, tiny_skia::SpreadMode::Pad, tiny_skia::Transform::identity()),
+            tiny_skia::Rect::from_xywh(x, gy, w, y + lift - gy),
+        ) {
+            let mut p = tiny_skia::Paint::default();
+            p.shader = sh;
+            c.pm.fill_rect(rect, &p, t, None);
+        }
+    }
     // Hairline rim: brighter at the top edge, like light catching glass.
     let mut rim = tiny_skia::Paint::default();
     rim.anti_alias = true;

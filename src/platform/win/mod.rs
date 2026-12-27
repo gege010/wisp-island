@@ -5,6 +5,7 @@ mod audio;
 mod hotspot;
 mod media;
 mod setup;
+mod selftest;
 mod shell;
 mod surface;
 mod system;
@@ -54,6 +55,7 @@ const APP_QUIT: u32 = WM_APP + 13;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TICK: usize = 1;
 const TIMER_SLOW: usize = 2;
+const TIMER_SELFTEST: usize = 3;
 const HOTKEY_VOICE: i32 = 1;
 const HOTKEY_TOGGLE: i32 = 2;
 const REPO: &str = "gege010/wisp-island";
@@ -135,6 +137,10 @@ struct App {
     win_scale: f32,
     hits: Vec<(Hit, Action)>,
     body: Hit,
+    /// Something changed; the loop draws one frame for all of it.
+    dirty: bool,
+    mon: RECT,
+    work: RECT,
     frame_pos: (i32, i32),
     scale: f32,
     visible: bool,
@@ -155,8 +161,7 @@ struct App {
     was_low: [bool; 3],
     brightness_seen: bool,
     last_stats: f64,
-    idle_since: f64,
-    trimmed: bool,
+    selftest: Option<selftest::SelfTest>,
     day: crate::day::DayStore,
     last_minute: i32,
     water_at: f64,
@@ -248,6 +253,9 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         win_scale: 1.0,
         hits: Vec::new(),
         body: Hit { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        dirty: true,
+        mon: RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+        work: RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
         frame_pos: (0, 0),
         scale: 1.0,
         visible: false,
@@ -264,8 +272,7 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         was_low: [false; 3],
         brightness_seen: false,
         last_stats: -10.0,
-        idle_since: 0.0,
-        trimmed: false,
+        selftest: selftest::SelfTest::from_env(),
         day: crate::day::DayStore::load(&dir),
         last_minute: -1,
         water_at: 0.0,
@@ -281,9 +288,13 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         RegisterPowerSettingNotification(hwnd as HANDLE, &GUID_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
         RegisterHotKey(hwnd, HOTKEY_TOGGLE, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x57 /* W */);
         SetTimer(hwnd, TIMER_SLOW, 2000, None);
+        if std::env::var_os("WISP_SELFTEST").is_some() {
+            SetTimer(hwnd, TIMER_SELFTEST, 100, None);
+        }
     }
     shell::tray_add(hwnd, APP_TRAY, "Wisp");
     with_app(|a| {
+        a.update_monitor();
         a.apply_hotkeys();
         a.refresh_outputs();
         a.island.mic_muted = a.audio.mic_muted();
@@ -337,8 +348,9 @@ fn message_loop() {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         loop {
-            let animating = with_app(|a| a.visible && a.island.animating()).unwrap_or(false);
-            if animating {
+            let (anim, morph, dirty) = with_app(|a| (a.visible && a.island.animating(), a.island.morphing(), a.dirty)).unwrap_or((false, false, false));
+            if anim || dirty {
+                // Handle everything that is waiting, then draw once.
                 while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     if msg.message == WM_QUIT {
                         return;
@@ -346,10 +358,19 @@ fn message_loop() {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                with_app(|a| a.frame());
-                // Wait for the next vertical blank: smooth on 60 to 240 Hz screens.
-                if DwmFlush() < 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
+                with_app(|a| {
+                    a.dirty = false;
+                    a.frame();
+                });
+                if anim && morph {
+                    // Shape changes follow the display's refresh (60 to 240 Hz).
+                    if DwmFlush() < 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                } else if anim {
+                    // Ambient motion (music dots, voice level) needs about 30
+                    // frames a second; wake early for any input.
+                    MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 33, QS_ALLINPUT);
                 }
             } else {
                 with_app(|a| a.schedule());
@@ -366,6 +387,22 @@ fn message_loop() {
 
 impl App {
     fn monitor(&self) -> (RECT, RECT) {
+        (self.mon, self.work)
+    }
+
+    /// Finds the screen the island lives on; called on start, on display or
+    /// setting changes and every 2 seconds, not on every frame.
+    fn update_monitor(&mut self) {
+        let (m, w) = self.find_monitor();
+        if m.left != self.mon.left || m.top != self.mon.top || m.right != self.mon.right || m.bottom != self.mon.bottom {
+            self.dirty = true;
+        }
+        self.mon = m;
+        self.work = w;
+        self.scale = surface::dpi_for_rect(&m);
+    }
+
+    fn find_monitor(&self) -> (RECT, RECT) {
         let list = surface::monitor_rects();
         let pick = match self.island.cfg.monitor.as_str() {
             "cursor" => {
@@ -417,9 +454,10 @@ impl App {
         if let Voice::Listening { since, .. } = self.island.voice {
             self.island.voice = Voice::Listening { level: self.voice.level(), since };
         }
-        let (mon, _) = self.monitor();
-        self.scale = surface::dpi_for_rect(&mon);
+        let mon = self.mon;
+        let t0 = clock();
         let f = render::render(&self.island, &mut self.text, self.scale);
+        let t1 = clock();
         let w = f.pm.width() as i32;
         let x = mon.left + ((mon.right - mon.left) - w) / 2;
         let y = mon.top;
@@ -427,21 +465,8 @@ impl App {
         self.hits = f.hits;
         self.body = f.body;
         self.surface.present(self.hwnd, &f.pm, x, y);
-        self.trimmed = false;
-    }
-
-    /// Releases caches once the island has been idle for a while.
-    fn maybe_trim(&mut self, now: f64) {
-        let idle = !self.island.expanded && !self.island.animating() && matches!(self.island.compact(), Compact::Idle | Compact::Peek | Compact::Watch | Compact::Media);
-        if !idle {
-            self.idle_since = now;
-            return;
-        }
-        if !self.trimmed && now - self.idle_since > 20.0 {
-            self.text.trim();
-            self.surface.trim();
-            system::trim_working_set();
-            self.trimmed = true;
+        if let Some(st) = &mut self.selftest {
+            st.frame((t1 - t0) * 1000.0, (clock() - t1) * 1000.0, t0);
         }
     }
 
@@ -851,6 +876,7 @@ impl App {
                 }
                 Effect::Reposition => {
                     self.island.monitors = surface::monitor_rects().len();
+                    self.update_monitor();
                 }
                 Effect::Quit => unsafe {
                     PostQuitMessage(0);
@@ -978,6 +1004,121 @@ impl App {
         self.refresh_window();
     }
 
+    /// One step of the WISP_SELFTEST run. Returns 1 to open the settings
+    /// window, 2 to close it and 3 to quit, which must happen outside the
+    /// app borrow.
+    fn selftest_tick(&mut self) -> u8 {
+        let now = clock();
+        let morphing = self.island.morphing();
+        let Some(st) = self.selftest.as_mut() else { return 0 };
+        if st.started < 0.0 {
+            st.started = now;
+            st.step_at = now;
+        }
+        let since = now - st.step_at;
+        let settled = !morphing && since > 0.4;
+        let mut action: Option<Action> = None;
+        let mut code = 0;
+        let advance = match st.step {
+            0 if now - st.started >= 2.0 => {
+                st.memory("just started");
+                true
+            }
+            1 if since >= 5.0 => {
+                st.memory("idle 5 s");
+                st.begin("music compact");
+                true
+            }
+            2 if since >= 3.0 => {
+                st.report();
+                st.memory("music, cover, lyrics");
+                st.begin("open");
+                action = Some(Action::Expand);
+                true
+            }
+            3 | 4 | 5 | 6 if settled => {
+                st.report();
+                let tab = [Tab::Today, Tab::Agent, Tab::Controls, Tab::Music][st.step - 3];
+                st.begin(&format!("tab {tab:?}"));
+                action = Some(Action::Tab(tab));
+                true
+            }
+            7 if settled => {
+                st.report();
+                true
+            }
+            8 if since >= 1.0 => {
+                st.memory("panel open");
+                st.begin("close");
+                action = Some(Action::Collapse);
+                true
+            }
+            9 if settled => {
+                st.report();
+                true
+            }
+            10 if since >= 2.0 => {
+                st.memory("after closing");
+                code = 1;
+                true
+            }
+            11 if since >= 1.5 => {
+                st.memory("settings window open");
+                code = 2;
+                true
+            }
+            12 if since >= 1.5 => {
+                st.memory("settings window closed");
+                true
+            }
+            13 if since >= 10.0 => {
+                st.memory("idle again 10 s");
+                code = 3;
+                true
+            }
+            _ => false,
+        };
+        if advance {
+            st.step += 1;
+            st.step_at = now;
+        }
+        if advance && self.selftest.as_ref().is_some_and(|s| s.step == 2) {
+            self.fake_music();
+        }
+        if let Some(a) = action {
+            let fx = self.island.handle(a);
+            self.run(fx);
+        }
+        self.dirty = true;
+        code
+    }
+
+    /// Made-up music with a cover and lyrics for the self test.
+    fn fake_music(&mut self) {
+        let n = 256u32;
+        let mut px = Vec::with_capacity((n * n * 4) as usize);
+        for y in 0..n {
+            for x in 0..n {
+                px.extend_from_slice(&[(40 + x * 180 / n) as u8, (60 + y * 90 / n) as u8, (240 - x * 90 / n) as u8, 255]);
+            }
+        }
+        let now = clock();
+        let m = &mut self.island.media;
+        m.available = true;
+        m.playing = true;
+        m.title = "Low Tide".into();
+        m.artist = "Harbor Lights".into();
+        m.app = "Spotify".into();
+        m.duration = 214.0;
+        m.position = 60.0;
+        m.read_at = now;
+        m.art = Picture::from_rgba(n, n, &px);
+        m.accent = m.art.as_ref().map(|p| p.accent());
+        let lrc = "[00:58.00]Lanterns over quiet water\n[01:02.00]We keep the window open late\n[01:09.00]Morning finds us half awake\n[01:15.00]Soft static on the radio";
+        self.island.lyrics.lines = crate::lyrics::parse_lrc(lrc);
+        self.island.lyrics.loading = false;
+    }
+
     fn codex_path(&self) -> Option<PathBuf> {
         std::fs::read_to_string(self.dir.join("codex-path.txt")).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_file())
     }
@@ -1020,6 +1161,7 @@ impl App {
     /// Light checks every 2 seconds; returns true when the island must redraw.
     fn slow_tick(&mut self) -> bool {
         let mut dirty = self.minute_tick();
+        self.update_monitor();
         let now = clock();
         let (mon, _) = self.monitor();
         let front = system::front_state(&[self.hwnd, self.settings], &mon);
@@ -1037,7 +1179,6 @@ impl App {
             self.read_stats();
             dirty = true;
         }
-        self.maybe_trim(now);
         dirty
     }
 
@@ -1342,23 +1483,23 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             }
             let (x, y) = lp_xy(lp);
             a.island.hover = Some((x as f32 / a.scale, y as f32 / a.scale));
-            a.frame();
+            a.dirty = true;
         }),
         WM_MOUSELEAVE => with_app(|a| {
             a.tracking = false;
             a.island.hover = None;
-            a.frame();
+            a.dirty = true;
         }),
         WM_LBUTTONUP => with_app(|a| {
             let (x, y) = lp_xy(lp);
             deferred = a.click(x as f32 / a.scale, y as f32 / a.scale);
-            a.frame();
+            a.dirty = true;
         }),
         WM_LBUTTONDBLCLK => with_app(|a| {
             if !a.island.expanded {
                 a.manual_peek = !a.manual_peek;
                 a.island.peek = a.manual_peek;
-                a.frame();
+                a.dirty = true;
             }
         }),
         WM_RBUTTONUP => {
@@ -1372,16 +1513,30 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
         WM_ACTIVATE => with_app(|a| {
             if (w & 0xFFFF) as u32 == WA_INACTIVE && a.island.expanded {
                 a.island.expanded = false;
-                a.frame();
+                a.dirty = true;
             }
         }),
+        WM_TIMER if w == TIMER_SELFTEST => {
+            match with_app(|a| a.selftest_tick()).unwrap_or(0) {
+                1 => open_settings_window(),
+                2 => {
+                    let h = with_app(|a| a.settings).unwrap_or(std::ptr::null_mut());
+                    if !h.is_null() {
+                        unsafe { DestroyWindow(h) };
+                    }
+                }
+                3 => unsafe { PostQuitMessage(0) },
+                _ => {}
+            }
+            Some(())
+        }
         WM_TIMER => with_app(|a| {
             // The 2 second check redraws only when something changed; the
             // scheduled tick always does.
             let redraw = if w == TIMER_SLOW { a.slow_tick() } else { true };
             if redraw && a.visible {
                 a.update_clock();
-                a.frame();
+                a.dirty = true;
             }
         }),
         WM_HOTKEY => with_app(|a| {
@@ -1395,7 +1550,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
         }),
         APP_MEDIA => with_app(|a| {
             a.on_media();
-            a.frame();
+            a.dirty = true;
         }),
         APP_VOLUME => with_app(|a| {
             if let Some(v) = a.audio.take_volume() {
@@ -1403,7 +1558,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 if a.island.cfg.hide_windows_osd && a.island.cfg.hud {
                     hide_native_osd();
                 }
-                a.frame();
+                a.dirty = true;
             }
         }),
         APP_DEVICES => with_app(|a| {
@@ -1414,17 +1569,17 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 }
             }
             a.refresh_outputs();
-            a.frame();
+            a.dirty = true;
         }),
         APP_INBOX => with_app(|a| {
             a.on_inbox();
-            a.frame();
+            a.dirty = true;
         }),
         APP_TOGGLE => with_app(|a| {
             let v = !a.visible;
             a.show(v);
             if v {
-                a.frame();
+                a.dirty = true;
             }
         }),
         APP_QUIT => {
@@ -1446,18 +1601,18 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                     if a.island.expanded {
                         a.activate();
                     }
-                    a.frame();
+                    a.dirty = true;
                 });
             }
             Some(())
         }
         APP_DOWNLOADS => with_app(|a| {
             a.island.downloads = a.downloads.lock().map(|d| d.clone()).unwrap_or_default();
-            a.frame();
+            a.dirty = true;
         }),
         APP_PRIVACY => with_app(|a| {
             a.island.privacy = a.privacy.lock().map(|p| *p).unwrap_or_default();
-            a.frame();
+            a.dirty = true;
         }),
         APP_VOICE => with_app(|a| {
             let st = a.voice.state.lock().map(|s| s.clone()).unwrap_or_default();
@@ -1476,17 +1631,17 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 }
                 other => a.island.voice = other.clone(),
             }
-            a.frame();
+            a.dirty = true;
         }),
         APP_JOBS => with_app(|a| {
             a.on_jobs();
-            a.frame();
+            a.dirty = true;
         }),
         APP_TRANSFER => with_app(|a| {
             a.sync_shelf();
             a.island.transfer.phones = a.island.transfer.phones.max(1);
             a.on_jobs();
-            a.frame();
+            a.dirty = true;
         }),
         WM_POWERBROADCAST => with_app(|a| {
             if w as u32 == PBT_APMPOWERSTATUSCHANGE {
@@ -1496,7 +1651,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 if let (Some((p, c)), Some((_, was))) = (now, before) {
                     if c != was {
                         a.island.show_hud(Hud::Battery { pct: p, charging: c });
-                        a.frame();
+                        a.dirty = true;
                     }
                 }
             } else if w as u32 == PBT_POWERSETTINGCHANGE {
@@ -1505,7 +1660,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                     let pct = unsafe { *(data.Data.as_ptr() as *const u32) }.min(100) as u8;
                     if a.brightness_seen {
                         a.island.show_hud(Hud::Brightness { pct });
-                        a.frame();
+                        a.dirty = true;
                     }
                     a.brightness_seen = true;
                 }
@@ -1513,7 +1668,8 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
         }),
         WM_DISPLAYCHANGE | WM_DPICHANGED => with_app(|a| {
             a.island.monitors = surface::monitor_rects().len();
-            a.frame();
+            a.update_monitor();
+            a.dirty = true;
         }),
         WM_NCHITTEST => {
             // Clicks on the shadow fall through to whatever is underneath.
@@ -1598,7 +1754,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPA
                 let act = a.win_hits.iter().rev().find(|(h, _)| p.0 >= h.x && p.0 <= h.x + h.w && p.1 >= h.y && p.1 <= h.y + h.h).map(|(_, a)| a.clone());
                 if let Some(act) = act {
                     deferred = a.win_action(act);
-                    a.frame();
+                    a.dirty = true;
                 }
             });
             unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };

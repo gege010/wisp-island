@@ -65,11 +65,6 @@ impl Layered {
         self.h = 0;
     }
 
-    /// Frees the bitmap while the island sits idle and hidden.
-    pub fn trim(&mut self) {
-        self.release();
-    }
-
     pub fn present(&mut self, hwnd: HWND, pm: &Pixmap, x: i32, y: i32) {
         let (w, h) = (pm.width() as i32, pm.height() as i32);
         if !self.ensure(w, h) {

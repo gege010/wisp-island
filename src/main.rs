@@ -3,6 +3,7 @@
 
 mod agent;
 mod anim;
+mod bench;
 mod cli;
 mod config;
 mod day;
@@ -52,6 +53,10 @@ fn run(args: cli::Args) -> Result<(), String> {
         let _ = std::fs::write(&crash, format!("Wisp {} crashed: {info}\n", env!("CARGO_PKG_VERSION")));
         eprintln!("{info}");
     }));
+    if let Some(scale) = args.bench_render {
+        bench::run(scale);
+        return Ok(());
+    }
     if let Some(out) = &args.render_preview {
         return preview::run(out).map_err(|e| e.to_string());
     }
