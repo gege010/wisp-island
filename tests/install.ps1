@@ -1,3 +1,5 @@
+# Waits only for the started process itself (Start-Process -Wait would also
+# wait for the island it launches).
 # Installs, launches, upgrades over a running copy, and uninstalls Wisp.
 # Usage: pwsh tests/install.ps1 <path to wisp.exe>
 param([string]$Exe)
@@ -30,7 +32,7 @@ $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 
 # Fresh install
-Start-Process $setup -ArgumentList "--quiet", "--autostart" -Wait
+(Start-Process $setup -ArgumentList "--quiet", "--autostart" -PassThru).WaitForExit()
 Check (Test-Path $installed) "wisp.exe installed in $dir"
 Check (Test-Path $lnk) "Start Menu shortcut"
 $entry = Get-ItemProperty $un -ErrorAction SilentlyContinue
@@ -45,7 +47,7 @@ $first = IslandUp
 Check ($first -ne $null) "installed copy shows the island"
 
 # Upgrade over the running copy
-Start-Process $setup -ArgumentList "--quiet", "--launch" -Wait
+(Start-Process $setup -ArgumentList "--quiet", "--launch" -PassThru).WaitForExit()
 Start-Sleep -Seconds 6
 Check ($first.HasExited) "running copy was closed for the upgrade"
 $second = IslandUp
@@ -53,7 +55,7 @@ Check ($second -ne $null -and $second.Id -ne $first.Id) "upgraded copy is runnin
 Check ((Get-ItemProperty $run -ErrorAction SilentlyContinue).Wisp -like "*--background*") "upgrade kept start with Windows"
 
 # Uninstall
-Start-Process $installed -ArgumentList "--uninstall", "--quiet" -Wait
+(Start-Process $installed -ArgumentList "--uninstall", "--quiet" -PassThru).WaitForExit()
 Start-Sleep -Seconds 6
 Check ((IslandUp) -eq $null) "island closed"
 Check (-not (Test-Path $installed)) "wisp.exe removed"
