@@ -32,6 +32,9 @@ jobs:
       - name: Install, upgrade and uninstall
         shell: pwsh
         run: ./tests/install.ps1 target/release/wisp.exe
+      - name: Update path without a login
+        shell: pwsh
+        run: ./tests/update.ps1
       - name: Make the setup file
         shell: pwsh
         run: Copy-Item target/release/wisp.exe target/release/wisp-setup.exe

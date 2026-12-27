@@ -147,6 +147,12 @@ fn run(args: cli::Args) -> Result<(), String> {
     if args.uninstall {
         return platform::uninstall(args.quiet);
     }
+    #[cfg(windows)]
+    if let Some(url) = std::env::var_os("WISP_UPDATE_TEST") {
+        // Test hook for the build: the same download and swap that the
+        // Update button runs.
+        return platform::update_test(&url.to_string_lossy());
+    }
     if args.install || platform::is_setup_exe() {
         return platform::install(args.quiet, args.autostart, args.launch);
     }

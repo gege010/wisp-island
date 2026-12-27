@@ -1473,6 +1473,16 @@ impl App {
 /// Downloads a release exe next to the running one and swaps them. Windows
 /// lets a running exe be renamed, so the old file is moved aside and removed
 /// on the next start.
+/// Runs the Update button's download and swap once (for the build's test).
+pub fn update_test(url: &str) -> Result<(), String> {
+    if !url.starts_with(&format!("https://github.com/{REPO}/releases/download/")) || !url.ends_with("/wisp.exe") {
+        return Err("Not a Wisp release download".into());
+    }
+    let exe = install_update(url)?;
+    println!("updated {}", exe.display());
+    Ok(())
+}
+
 fn install_update(url: &str) -> Result<PathBuf, String> {
     let exe = util::exe_path();
     let dir = exe.parent().ok_or("No folder for wisp.exe")?.to_path_buf();
