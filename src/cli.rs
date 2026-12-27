@@ -28,6 +28,9 @@ Other:
   --toggle                              Show or hide the running island
   --settings                            Open the settings window of the running island
   --background                          Start without opening settings
+  --install [--quiet] [--autostart|--no-autostart] [--launch]
+                                        Install for this user (also: run wisp-setup.exe)
+  --uninstall [--quiet]                 Remove the installed copy; settings stay
   --data-dir <DIR>                      Use another data folder
   --render-preview <DIR>                Write preview PNGs and exit
   -h, --help                            Print help
@@ -57,6 +60,11 @@ pub struct Args {
     pub relaunch: bool,
     pub data_dir: Option<PathBuf>,
     pub render_preview: Option<PathBuf>,
+    pub install: bool,
+    pub uninstall: bool,
+    pub quiet: bool,
+    pub autostart: Option<bool>,
+    pub launch: bool,
 }
 
 pub enum Parsed {
@@ -117,6 +125,12 @@ pub fn parse(raw: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> 
             "--settings" => args.settings = flag_only(&inline)?,
             "--background" => args.background = flag_only(&inline)?,
             "--relaunch" => args.relaunch = flag_only(&inline)?,
+            "--install" => args.install = flag_only(&inline)?,
+            "--uninstall" => args.uninstall = flag_only(&inline)?,
+            "--quiet" => args.quiet = flag_only(&inline)?,
+            "--autostart" => args.autostart = Some(flag_only(&inline)?),
+            "--no-autostart" => args.autostart = Some(!flag_only(&inline)?),
+            "--launch" => args.launch = flag_only(&inline)?,
             "--data-dir" => args.data_dir = Some(inp.value(&flag, inline)?.into()),
             "--render-preview" => args.render_preview = Some(inp.value(&flag, inline)?.into()),
             "--sync-codex" => {

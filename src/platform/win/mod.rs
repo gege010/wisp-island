@@ -4,6 +4,7 @@
 mod audio;
 mod hotspot;
 mod media;
+mod setup;
 mod shell;
 mod surface;
 mod system;
@@ -49,6 +50,7 @@ const APP_PRIVACY: u32 = WM_APP + 9;
 const APP_VOICE: u32 = WM_APP + 10;
 const APP_JOBS: u32 = WM_APP + 11;
 const APP_TRANSFER: u32 = WM_APP + 12;
+const APP_QUIT: u32 = WM_APP + 13;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TICK: usize = 1;
 const TIMER_SLOW: usize = 2;
@@ -67,7 +69,10 @@ fn trace(step: &str) {
 pub enum Signal {
     Toggle,
     Settings,
+    Quit,
 }
+
+pub use setup::{install, is_setup_exe, uninstall};
 
 /// Lets CLI output reach the terminal that started Wisp (it is a GUI app).
 pub fn attach_console() {
@@ -79,7 +84,7 @@ pub fn attach_console() {
     }
 }
 
-fn running_window() -> HWND {
+pub(super) fn running_window() -> HWND {
     let c = wide(CLASS_ISLAND);
     unsafe { FindWindowW(c.as_ptr(), std::ptr::null()) }
 }
@@ -93,7 +98,7 @@ pub fn signal_running(s: Signal) -> bool {
     if h.is_null() {
         return false;
     }
-    post(h, match s { Signal::Toggle => APP_TOGGLE, Signal::Settings => APP_SETTINGS }, 0, 0);
+    post(h, match s { Signal::Toggle => APP_TOGGLE, Signal::Settings => APP_SETTINGS, Signal::Quit => APP_QUIT }, 0, 0);
     true
 }
 
@@ -187,6 +192,7 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     if let Some(d) = util::exe_path().parent() {
         let _ = std::fs::remove_file(d.join("wisp.old.exe"));
     }
+    setup::refresh_entry();
     let mut cfg = Settings::load(&dir);
     cfg.autostart = shell::autostart_enabled();
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -481,7 +487,7 @@ impl App {
                     let page = v.get("html_url")?.as_str()?.to_string();
                     let asset = v.get("assets").and_then(|a| a.as_array()).and_then(|list| {
                         list.iter().filter_map(|a| a.get("browser_download_url")?.as_str()).find(|u| {
-                            u.starts_with(&format!("https://github.com/{REPO}/releases/download/")) && u.to_ascii_lowercase().ends_with(".exe")
+                            u.starts_with(&format!("https://github.com/{REPO}/releases/download/")) && u.ends_with("/wisp.exe")
                         })
                     });
                     newer(&tag, env!("CARGO_PKG_VERSION")).then(|| (tag, page, asset.map(str::to_string)))
@@ -1421,6 +1427,10 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 a.frame();
             }
         }),
+        APP_QUIT => {
+            unsafe { PostQuitMessage(0) };
+            Some(())
+        }
         APP_SETTINGS => {
             open_settings_window();
             Some(())

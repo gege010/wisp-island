@@ -138,5 +138,11 @@ fn run(args: cli::Args) -> Result<(), String> {
             return Ok(());
         }
     }
+    if args.uninstall {
+        return platform::uninstall(args.quiet);
+    }
+    if args.install || platform::is_setup_exe() {
+        return platform::install(args.quiet, args.autostart, args.launch);
+    }
     platform::run_app(dir, !args.background || args.settings, args.relaunch)
 }

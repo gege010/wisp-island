@@ -21,15 +21,23 @@ jobs:
       - name: Idle memory and CPU of the running island
         shell: pwsh
         run: ./tests/idle.ps1 target/release/wisp.exe
-      - name: Attach wisp.exe to the release
+      - name: Install, upgrade and uninstall
+        shell: pwsh
+        run: ./tests/install.ps1 target/release/wisp.exe
+      - name: Make the setup file
+        shell: pwsh
+        run: Copy-Item target/release/wisp.exe target/release/wisp-setup.exe
+      - name: Attach wisp.exe and wisp-setup.exe to the release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" target/release/wisp.exe --clobber
+        run: gh release upload "${{ github.event.release.tag_name }}" target/release/wisp.exe target/release/wisp-setup.exe --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: wisp-windows-x64
-          path: target/release/wisp.exe
+          path: |
+            target/release/wisp.exe
+            target/release/wisp-setup.exe
       - uses: actions/upload-artifact@v4
         if: always()
         with:

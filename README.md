@@ -27,6 +27,15 @@ Island kecil di bagian atas layar Windows: musik dengan lirik, matahari terbit d
 
 Screenshot di atas dirender dari kode ini dengan data contoh (lagu, lirik, angka) yang dikarang.
 
+## Unduh
+
+Ambil dari halaman [Releases](https://github.com/gege010/wisp-island/releases/latest):
+
+- **wisp-setup.exe**: pemasang untuk akunmu, tanpa izin admin. Wisp masuk ke Start Menu dan ke Pengaturan > Aplikasi (untuk menghapusnya), dengan pilihan mulai bersama Windows. Jalankan lagi untuk memperbarui, walaupun Wisp sedang berjalan.
+- **wisp.exe**: versi portabel, langsung jalan dari folder mana saja.
+
+Keduanya file yang sama, sekitar 1,3 MB. Pengaturan dan file yang diterima disimpan di `%LOCALAPPDATA%\Wisp` dan tidak ikut terhapus saat Wisp dihapus. Tombol Update di Tentang bekerja untuk kedua cara.
+
 ## Pemakaian
 
 ```
@@ -41,6 +50,8 @@ wisp todo "09:30 Telepon klinik" [--daily]
 wisp todo --list
 wisp --pulse [--json]      cetak kuota agent
 wisp --mcp                 server MCP lewat stdio
+wisp --install             pasang untuk akun ini (sama dengan wisp-setup.exe)
+wisp --uninstall           hapus salinan yang terpasang
 ```
 
 Pintasan: Alt+Shift+W menampilkan atau menyembunyikan island, Alt+Shift+Space untuk ketik suara bila diaktifkan. Klik kanan island atau ikon tray untuk menu.
