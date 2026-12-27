@@ -1,6 +1,6 @@
 # Wisp
 
-Island kecil di bagian atas layar Windows: musik dengan lirik, matahari terbit dan terbenam, jam dunia, to-do, kuota agent coding, transfer file ke HP, timer fokus, dan kontrol sistem. Satu file `wisp.exe` sekitar 1,4 MB, tanpa installer dan tanpa runtime tambahan.
+Island kecil di bagian atas layar Windows: musik dengan lirik, matahari terbit dan terbenam, jam dunia, to-do, kuota agent coding, transfer file ke HP, timer fokus, dan kontrol sistem. Satu file `wisp.exe` sekitar 1,5 MB tanpa runtime tambahan, bisa dipasang dengan `wisp-setup.exe` atau langsung dijalankan.
 
 > Versi 0.1.0 masih pratinjau: dibangun dan diuji otomatis, tetapi belum banyak dicoba di perangkat Windows sungguhan. Laporkan masalah di Issues.
 
@@ -35,7 +35,7 @@ Ambil dari halaman [Releases](https://github.com/gege010/wisp-island/releases/la
 - **wisp-setup.exe**: pemasang untuk akunmu, tanpa izin admin. Wisp masuk ke Start Menu dan ke Pengaturan > Aplikasi (untuk menghapusnya), dengan pilihan mulai bersama Windows. Jalankan lagi untuk memperbarui, walaupun Wisp sedang berjalan.
 - **wisp.exe**: versi portabel, langsung jalan dari folder mana saja.
 
-Keduanya file yang sama, sekitar 1,3 MB. Pengaturan dan file yang diterima disimpan di `%LOCALAPPDATA%\Wisp` dan tidak ikut terhapus saat Wisp dihapus. Tombol Update di Tentang bekerja untuk kedua cara.
+Keduanya file yang sama, sekitar 1,5 MB. Pengaturan dan file yang diterima disimpan di `%LOCALAPPDATA%\Wisp` dan tidak ikut terhapus saat Wisp dihapus. Tombol Update di Tentang bekerja untuk kedua cara.
 
 ## Pemakaian
 
@@ -65,11 +65,17 @@ Kalau ingin memasang status line Claude Code sendiri, tanpa tombol Sambungkan, t
 
 ## Ringan
 
-`wisp.exe` sekitar 1,4 MB (0,7 MB setelah di-ZIP) dan hanya memakai 43 paket Rust. Hal yang membuatnya ringan:
+`wisp.exe` hanya memakai 47 paket Rust. Angka yang diukur otomatis di Windows pada setiap build:
 
-- Satu font Inter variabel yang dipangkas ke huruf Latin (40 KB). Glyph dibuat saat dibutuhkan, tidak di-parse semua di awal. Huruf lain (CJK, Arab, dan sebagainya) diambil dari font Windows lewat memory map.
+- Memori: kolom Memory di Task Manager sekitar 2 MB saat diam. Memori privat 3 MB saat diam, 3,5 MB saat lagu dengan sampul dan lirik tampil, 6,3 MB saat panel terbuka, kembali ke sekitar 4 MB setelah panel ditutup. Tanpa memaksa Windows membuang memori.
+- Animasi: satu frame saat panel membuka atau berganti tab selesai dalam 4 sampai 6 ms, cukup untuk layar 60 sampai 144 Hz. Gerakan bentuk mengikuti refresh layar.
+- CPU saat diam: 0%.
+
+Hal yang membuatnya ringan:
+
+- Satu font Inter variabel yang dipangkas ke huruf Latin (40 KB). Glyph dibuat saat dibutuhkan. Huruf lain (CJK, Arab, dan sebagainya) diambil dari font Windows lewat memory map.
 - Sampul album di-decode dengan WIC bawaan Windows, HTTPS lewat WinHTTP, server transfer memakai `std::net`. Tidak ada crate gambar, TLS, async runtime, atau parser CLI.
-- Saat diam, island tidak merender apa pun dan tidur sampai ada kejadian atau sampai jam berganti. Cache glyph dan buffer dibuang setelah 20 detik diam.
+- Saat diam, island tidak menggambar apa pun dan tidur sampai ada kejadian. Buffer gambar panel dilepas saat island menutup.
 
 ## Membangun
 
