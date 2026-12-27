@@ -382,7 +382,7 @@ fn handle(stream: TcpStream, key: &str, shelf: &Mutex<Shelf>, ev: &(dyn Fn(Event
             respond(&stream, 200, "text/html; charset=utf-8", PAGE.as_bytes())
         }
         ("GET", "api/items") => {
-            let v = items_json(&shelf.lock().unwrap());
+            let v = items_json(&shelf.lock().unwrap_or_else(|e| e.into_inner()));
             json_resp(&stream, 200, v)
         }
         ("POST", "api/note") => {
@@ -396,7 +396,7 @@ fn handle(stream: TcpStream, key: &str, shelf: &Mutex<Shelf>, ev: &(dyn Fn(Event
             if text.is_empty() {
                 return json_resp(&stream, 400, json!({"error": "Empty note"}));
             }
-            shelf.lock().unwrap().add_note(&text, true);
+            shelf.lock().unwrap_or_else(|e| e.into_inner()).add_note(&text, true);
             ev(Event::Note { text });
             json_resp(&stream, 201, json!({"ok": true}))
         }
@@ -406,7 +406,7 @@ fn handle(stream: TcpStream, key: &str, shelf: &Mutex<Shelf>, ev: &(dyn Fn(Event
             if len > MAX_UPLOAD {
                 return json_resp(&stream, 413, json!({"error": "Files up to 4 GB"}));
             }
-            let dir = shelf.lock().unwrap().received_dir();
+            let dir = shelf.lock().unwrap_or_else(|e| e.into_inner()).received_dir();
             std::fs::create_dir_all(&dir)?;
             let target = unique_path(&dir, &name);
             let part = target.with_extension("wisp-part");
@@ -419,7 +419,7 @@ fn handle(stream: TcpStream, key: &str, shelf: &Mutex<Shelf>, ev: &(dyn Fn(Event
             match result {
                 Ok(n) if n == len => {
                     std::fs::rename(&part, &target)?;
-                    shelf.lock().unwrap().add_file(&target, true);
+                    shelf.lock().unwrap_or_else(|e| e.into_inner()).add_file(&target, true);
                     ev(Event::Received { name: name.clone(), size: n, path: target });
                     json_resp(&stream, 201, json!({"ok": true, "name": name}))
                 }
@@ -430,14 +430,14 @@ fn handle(stream: TcpStream, key: &str, shelf: &Mutex<Shelf>, ev: &(dyn Fn(Event
             }
         }
         ("DELETE", r) if r.starts_with("api/item/") => {
-            let ok = shelf.lock().unwrap().remove(&r[9..]);
+            let ok = shelf.lock().unwrap_or_else(|e| e.into_inner()).remove(&r[9..]);
             ev(Event::Changed);
             json_resp(&stream, if ok { 200 } else { 404 }, json!({"ok": ok}))
         }
         ("GET", "qr.svg") => respond(&stream, 200, "image/svg+xml", qr_svg(&format!("http://{}{}", req.header("Host").unwrap_or(""), prefix)).as_bytes()),
         ("GET", r) if r.starts_with("api/file/") => {
             let id = &r[9..];
-            let item = shelf.lock().unwrap().items.iter().find(|i| i.id == id).cloned();
+            let item = shelf.lock().unwrap_or_else(|e| e.into_inner()).items.iter().find(|i| i.id == id).cloned();
             let Some(item) = item else { return respond(&stream, 404, "text/plain", b"Gone") };
             if let Some(note) = item.note {
                 return respond(&stream, 200, "text/plain; charset=utf-8", note.as_bytes());

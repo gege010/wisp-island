@@ -1,6 +1,6 @@
 [package]
 name = "wisp"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "A light Dynamic Island for Windows with media, lyrics, phone transfer, voice typing and AI agent quota"
 license = "MIT"
@@ -25,13 +25,21 @@ windows = { version = "0.58", features = [
   "Foundation_Collections",
   "Media_Control",
   "Storage_Streams",
+  "ApplicationModel",
+  "UI_Notifications",
+  "UI_Notifications_Management",
   "Devices_WiFiDirect",
   "Security_Credentials",
   "Win32_Foundation",
   "Win32_Graphics_Imaging",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
+  "Win32_Graphics_Gdi",
   "Win32_System_Com",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_SystemServices",
+  "Win32_UI_Shell_Common",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Variant",
   "Win32_UI_Shell",
@@ -49,6 +57,10 @@ windows-sys = { version = "0.61", features = [
   "Win32_Networking_WinSock",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Security_Cryptography",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Recovery",
   "Win32_Security", "Win32_System_Console", "Win32_System_DataExchange",
   "Win32_System_IO",
   "Win32_System_LibraryLoader",
@@ -76,4 +88,5 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"
+# A bug in one event must not end Wisp: `with_app` catches it and goes on.
+panic = "unwind"

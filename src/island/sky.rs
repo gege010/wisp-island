@@ -54,6 +54,96 @@ fn light(d: &DayView) -> Light {
     Light { sky, day, way: way.clamp(0.0, 1.0) }
 }
 
+/// The colour of the sky right now, for the light in the Today section.
+pub fn light_of(m: &Island) -> Color {
+    light(&m.day).sky
+}
+
+/// The whole sky of today as a card: the sun or the moon on its way, the
+/// hour's light behind it. Without `path` only the light.
+pub fn card(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32, path: bool) {
+    let a = |c: Color| with_alpha(c, alpha);
+    let li = light(&m.day);
+    let r = 20.0;
+    ui.c.rect(x, y, w, h, r, a(with_alpha(li.sky, 0.55)));
+    ui.c.fade_rect(x, y, w, h, r, x, x + w, &[(0.0, a((8, 10, 18, 120))), (li.way.clamp(0.05, 0.95), a((8, 10, 18, 0))), (1.0, a((8, 10, 18, 130)))]);
+    if !path {
+        ui.c.glow_rect(x, y, w, h, r, x + w - 52.0, y + 40.0, 96.0, a(with_alpha(if li.day { SUN } else { MOON }, 0.28)));
+        return;
+    }
+    let base = y + h - 30.0;
+    let (x0, x1) = (x + 74.0, x + w - 74.0);
+    let arc = |t: f32| (x0 + (x1 - x0) * t, base - (h - 50.0) * (PI * t).sin());
+    let pts: Vec<(f32, f32)> = (0..=48).map(|i| arc(i as f32 / 48.0)).collect();
+    let done = (li.way * 48.0).round() as usize;
+    ui.c.line(&pts, 1.6, a((255, 255, 255, 46)));
+    ui.c.line(&pts[..=done.min(48)], 2.2, a(with_alpha(if li.day { SUN } else { MOON }, 0.9)));
+    let (sx, sy) = arc(li.way);
+    if li.day {
+        ui.c.glow_rect(x, y, w, h, r, sx, sy, 58.0, a(with_alpha(SUN, 0.5)));
+        ui.c.circle(sx, sy, 8.0, a(SUN));
+    } else {
+        for (fx, fy, s) in [(0.06, 0.30, 0.9), (0.14, 0.58, 0.7), (0.23, 0.16, 1.0), (0.36, 0.44, 0.7), (0.47, 0.12, 0.8), (0.58, 0.52, 0.9), (0.71, 0.20, 0.7), (0.83, 0.42, 1.0), (0.93, 0.18, 0.8)] {
+            ui.c.circle(x + w * fx, y + h * fy, s, a((255, 255, 255, 150)));
+        }
+        ui.c.glow_rect(x, y, w, h, r, sx, sy, 46.0, a(with_alpha(MOON, 0.3)));
+        icons::draw(ui.c, Icon::Moon, sx, sy, 19.0, a(MOON));
+    }
+}
+
+/// The moon as it looks on a day; `age` as in `day::moon`.
+pub fn moon(ui: &mut Ui, cx: f32, cy: f32, r: f32, age: f32, alpha: f32) {
+    let a = |c: Color| with_alpha(c, alpha);
+    ui.c.circle(cx, cy, r, a((255, 255, 255, 34)));
+    // The lit part lies between the rim and the shadow's edge.
+    let edge = (2.0 * PI * age).cos();
+    let side = if age < 0.5 { 1.0 } else { -1.0 };
+    let mut pts = Vec::with_capacity(42);
+    for i in 0..=20 {
+        let t = PI * i as f32 / 20.0;
+        pts.push((cx + side * r * t.sin(), cy - r * t.cos()));
+    }
+    for i in (0..=20).rev() {
+        let t = PI * i as f32 / 20.0;
+        pts.push((cx + side * edge * r * t.sin(), cy - r * t.cos()));
+    }
+    ui.c.polygon(&pts, a(MOON));
+}
+
+/// A small picture of the weather.
+pub fn weather_icon(ui: &mut Ui, code: u16, day: bool, cx: f32, cy: f32, u: f32, alpha: f32) {
+    let a = |c: Color| with_alpha(c, alpha);
+    let sun = |ui: &mut Ui, x: f32, y: f32, r: f32| {
+        if day {
+            ui.c.circle(x, y, r * u, a(SUN));
+        } else {
+            icons::draw(ui.c, Icon::Moon, x, y, r * 2.4 * u, a(MOON));
+        }
+    };
+    if code <= 1 {
+        return sun(ui, cx, cy, 5.6);
+    }
+    if code == 2 {
+        sun(ui, cx + 3.6 * u, cy - 3.4 * u, 4.4);
+    }
+    let wet = code >= 51;
+    cloud(ui, cx - if code == 2 { 1.4 * u } else { 0.0 }, cy + if wet { -1.6 * u } else { 1.0 * u }, u * 0.92, a(if wet || code >= 45 { (186, 196, 212, 255) } else { (238, 242, 248, 255) }));
+    if wet {
+        let snow = matches!(code, 71..=77 | 85 | 86);
+        let storm = code >= 95;
+        for i in 0..3 {
+            let (dx, dy) = (cx + (i as f32 - 1.0) * 4.4 * u, cy + 5.0 * u);
+            if storm && i == 1 {
+                ui.c.line(&[(dx + 1.0 * u, dy - 0.6 * u), (dx - 1.2 * u, dy + 2.2 * u), (dx + 1.0 * u, dy + 2.2 * u), (dx - 1.0 * u, dy + 5.0 * u)], 1.3 * u, a(SUN));
+            } else if snow {
+                ui.c.circle(dx, dy + 1.4 * u, 1.0 * u, a(WHITE));
+            } else {
+                ui.c.line(&[(dx + 0.7 * u, dy), (dx - 0.5 * u, dy + 3.2 * u)], 1.2 * u, a((150, 196, 255, 255)));
+            }
+        }
+    }
+}
+
 /// Draws the sky in the left part of a body and lets it sink into the ink.
 /// `span` is the width the sun crosses, `u` the size of things in it.
 #[allow(clippy::too_many_arguments)]

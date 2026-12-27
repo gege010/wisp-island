@@ -28,6 +28,8 @@ pub struct Snapshot {
     pub duration: f64,
     pub can_seek: bool,
     pub track_changed: bool,
+    /// Players Windows knows of.
+    pub players: usize,
 }
 
 /// What happened to the cover. Kept apart from the snapshot, because players
@@ -46,6 +48,8 @@ pub enum Cmd {
     Props,
     /// Players came or went; event hooks must be made again.
     Sessions,
+    /// Show another player.
+    Player,
     PlayPause,
     Next,
     Prev,
@@ -131,16 +135,30 @@ impl Media {
     }
 }
 
-/// The session to show: the current one, unless it is paused while another
-/// app is playing.
-fn pick(manager: &Manager) -> Option<Session> {
+fn sessions(manager: &Manager) -> Vec<Session> {
+    manager.GetSessions().map(|l| (0..l.Size().unwrap_or(0)).filter_map(|i| l.GetAt(i).ok()).collect()).unwrap_or_default()
+}
+
+fn id_of(s: &Session) -> String {
+    s.SourceAppUserModelId().map(|h| h.to_string_lossy()).unwrap_or_default()
+}
+
+/// The session to show: the one the person chose, or the current one unless
+/// it is paused while another app is playing.
+fn pick(manager: &Manager, chosen: &Option<(String, Instant)>) -> Option<Session> {
     let playing = |s: &Session| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).map(|st| st == Status::Playing).unwrap_or(false);
+    let all = sessions(manager);
+    if let Some((id, at)) = chosen {
+        // A choice holds while it plays, and for a minute when it does not.
+        if let Some(s) = all.iter().find(|s| id_of(s) == *id).filter(|s| playing(s) || at.elapsed() < Duration::from_secs(60)) {
+            return Some(s.clone());
+        }
+    }
     let current = manager.GetCurrentSession().ok();
     if current.as_ref().is_some_and(playing) {
         return current;
     }
-    let other = manager.GetSessions().ok().and_then(|list| (0..list.Size().unwrap_or(0)).filter_map(|i| list.GetAt(i).ok()).find(playing));
-    other.or(current)
+    all.into_iter().find(playing).or(current)
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -229,6 +247,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, out: Arc<Mutex<Outbox>>, hwnd: usi
     let mut last_key = String::new();
     let mut tokens = Vec::new();
     let mut hunt = CoverHunt::default();
+    let mut chosen: Option<(String, Instant)> = None;
     loop {
         // Sleep until Windows reports something, or until a missing cover is
         // worth another look.
@@ -270,7 +289,12 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, out: Arc<Mutex<Outbox>>, hwnd: usi
                 Err(_) => break,
             }
         }
-        let session = pick(&manager);
+        if let Cmd::Player = cmd {
+            let ids: Vec<String> = sessions(&manager).iter().map(id_of).collect();
+            let at = watched.as_ref().and_then(|(_, id)| ids.iter().position(|i| i == id)).unwrap_or(0);
+            chosen = ids.get((at + 1) % ids.len().max(1)).map(|id| (id.clone(), Instant::now()));
+        }
+        let session = pick(&manager, &chosen);
         let id = session.as_ref().and_then(|s| s.SourceAppUserModelId().ok()).map(|h| h.to_string_lossy()).unwrap_or_default();
         let same = match (&session, &watched) {
             (Some(_), Some((_, old))) => *old == id && !rehook,
@@ -312,13 +336,14 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, out: Arc<Mutex<Outbox>>, hwnd: usi
                 _ => Ok(()),
             };
         }
-        let snap = match &session {
+        let mut snap = match &session {
             Some(s) => read(s, &mut last_key),
             None => {
                 last_key.clear();
                 Snapshot { track_changed: true, ..Default::default() }
             }
         };
+        snap.players = manager.GetSessions().and_then(|l| l.Size()).unwrap_or(0) as usize;
         let mut cover = None;
         match &session {
             Some(s) => {

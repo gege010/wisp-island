@@ -24,7 +24,7 @@
   &nbsp;·&nbsp; <a href="#privacy">Privacy</a>
 </p>
 
-<p align="center"><b>One 2 MB file. About 5 MB of memory. No runtime, no account, no telemetry.</b></p>
+<p align="center"><b>One 3 MB file. About 5 MB of memory. No runtime, no account, no telemetry.</b></p>
 
 ## It knows what time it is
 
@@ -32,19 +32,35 @@
 
 The sun and moon stand where they really are over the city you choose. The light follows the hour, and clouds, rain and snow follow the weather. Rest the mouse on it for the date, the temperature and what comes next.
 
+## One thing leads, the rest stay in sight
+
+When several things happen at once, Wisp picks the one you need to read and keeps up to two others in small bubbles beside it. Click a bubble to open its section.
+
+| Going on | In the island | In a bubble |
+|---|---|---|
+| Music and a focus timer | The lyric | Minutes left on the timer |
+| The timer's last minute | The countdown | The cover |
+| Something just started | It, for 4 seconds | What was there before |
+| A build or download, no music | Timer first, then the build, then the download | The next in line |
+| A paused song | Anything that is still running | The cover, for 30 seconds |
+| A message, a volume change or voice typing | It, until it is done | |
+
 ## Features
 
-![The music, Agent Pulse, Today and phone transfer panels](docs/panels.png)
+![The music, clipboard, focus timer and weather panels](docs/panels.png)
 
 | Feature | What you get |
 |---|---|
-| **Music** | Covers and synced lyrics for any player that uses Windows media controls. Translate line by line, nudge the timing per song, drag to seek. |
+| **Music** | Covers and synced lyrics for any player that uses Windows media controls. Translate line by line, nudge the timing per song, drag to seek, switch between players. |
+| **Clipboard** | The last 40 texts, links, colours, pictures and files. Press <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>V</kbd> in any app, type to search, press Enter to paste. Pin what you reuse. |
+| **Shelf** | Drag files or text onto the island and drag them out again in another app. |
 | **Downloads** | Name, size and speed while your browser downloads to the Downloads folder. Click the finished message to find the file. |
-| **Today** | Daylight left, weather, up to 3 world clocks from 24 cities, to-dos with reminders, and a water counter. |
+| **Today** | Daylight left, the next 8 hours of weather, air quality, a month calendar with the moon, up to 3 world clocks, to-dos with reminders, and a water counter. |
 | **Voice typing** | Press a shortcut, talk, and the text is typed into the window you are using. Speech is recognised on your PC with whisper.cpp. |
 | **Phone transfer** | Scan a QR code to send files and notes both ways over Wi-Fi. Nothing to install on the phone. No Wi-Fi? Wisp can start a hotspot. |
-| **Focus timer** | 15, 25, 45 or 50 minutes, with breaks that start by themselves. |
-| **System** | CPU, memory, ping and battery. Switch sound output, mute the mic, take a screenshot, lock or sleep. |
+| **Focus timer** | Any length from 1 to 180 minutes: scroll, type a number or pick a preset. Breaks and rounds can follow each other by themselves. |
+| **System** | CPU, memory, disk, network speed, ping and battery. Set the volume, switch sound output, mute the mic, take a screenshot, lock or sleep. |
+| **Windows notifications** | Shows the banners of your other apps in the island and its inbox. Off until you turn it on. |
 | **HUD and privacy** | Volume, brightness, charging and new audio devices, plus a dot whenever an app uses the microphone or camera. |
 
 ## Built for coding agents
@@ -95,7 +111,7 @@ To update, press **Update now** in **Settings → About**. Nothing is installed 
 
 ![The settings window in light and dark](docs/settings.png)
 
-Pill or notch, light or dark, any monitor, English or Indonesian. Wisp can slim down when a window is maximised and hide in full screen.
+Pill or notch, 8 colours, 4 sizes, any monitor, English or Indonesian. Wisp can slim down when a window is maximised and hide in full screen.
 
 ## Shortcuts
 
@@ -103,7 +119,9 @@ Pill or notch, light or dark, any monitor, English or Indonesian. Wisp can slim 
 |---|---|
 | <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>W</kbd> | Show or hide the island |
 | <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>Space</kbd> | Voice typing, once turned on. The keys can be changed. |
-| <kbd>↑</kbd> <kbd>↓</kbd> | Move between sections |
+| <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>V</kbd> | Clipboard history |
+| Scroll on the closed island | Volume |
+| <kbd>↑</kbd> <kbd>↓</kbd> | Move between sections, or through the clipboard |
 | <kbd>Tab</kbd>, then <kbd>Enter</kbd> | Choose and press a button |
 | <kbd>Space</kbd> / <kbd>←</kbd> <kbd>→</kbd> | Pause / skip 5 seconds in the music panel |
 | <kbd>Esc</kbd> | Close the panel, or cancel voice typing |
@@ -131,14 +149,14 @@ wisp --uninstall             remove the installed copy
 
 ## Light by design
 
-Measured with 0.4.0 on a Windows 11 laptop with a 165 Hz screen. The same script runs on every build.
+Measured with 0.5.0 on a Windows 11 laptop with a 165 Hz screen. The same script runs on every build.
 
 | What | Measured |
 |---|---|
-| Private memory, resting or playing music | 4 to 5 MB |
-| Private memory, panel open | about 6 MB |
-| Time to draw a panel frame | about 2 to 3 ms |
-| Program size | 2 MB |
+| Private memory, resting or playing music | 5 to 6 MB |
+| Private memory, panel open | 6 to 8 MB |
+| Time to draw a panel frame | about 2 to 5 ms |
+| Program size | 3 MB |
 
 - **It sleeps.** At rest Wisp draws nothing until something changes, and it frees the panel's buffers when it closes.
 - **It uses what Windows has.** Pictures are decoded by WIC and HTTPS goes through WinHTTP, so there is no image, TLS or async crate.
@@ -148,6 +166,8 @@ Measured with 0.4.0 on a Windows 11 laptop with a 165 Hz screen. The same script
 
 Wisp has no account, no analytics and no cloud. Your voice and files stay on your devices. Sign-in files of your agents are never read.
 
+Clipboard history stays in memory and is gone after a restart. What you pin is encrypted for your Windows account, except pinned pictures, which are plain PNG files in Wisp's data folder. Copies that an app marks as secret, as most password managers do, are never kept.
+
 <details>
 <summary><b>Every outside service Wisp talks to</b></summary>
 
@@ -156,7 +176,7 @@ Wisp has no account, no analytics and no cloud. Your voice and files stay on you
 | [LRCLIB](https://lrclib.net), NetEase Cloud Music | Song title and artist, plus album and length to LRCLIB | Looking up lyrics; results are cached |
 | [iTunes Search](https://performance-partners.apple.com/search-api) | Song title and artist | A player shares no cover; can be turned off |
 | Google Translate | Lyric text | Only with lyric translation on |
-| [Open-Meteo](https://open-meteo.com) | Coordinates of the city you chose | Every 30 minutes; can be turned off |
+| [Open-Meteo](https://open-meteo.com) | Coordinates of the city you chose | Weather and air quality every 30 minutes; each can be turned off |
 | GitHub, Hugging Face | A plain download request | One download of the voice engine and model |
 | GitHub | A plain web request | Checking for a new version; can be turned off |
 

@@ -20,11 +20,6 @@ pub struct Frame {
     pub body: Hit,
 }
 
-/// Ink: near-black with a faint cool lift at the top.
-const INK_TOP: Color = (27, 29, 34, 255);
-const INK_BOTTOM: Color = (12, 13, 16, 255);
-const INK_COMPACT: Color = (15, 16, 19, 255);
-
 /// Draws one frame into a buffer of its own (previews and timings).
 pub fn render(m: &Island, text: &mut Text, scale: f32) -> (Pixmap, Frame) {
     let (w, h) = buffer_size(m, scale, (0.0, 0.0));
@@ -36,7 +31,8 @@ pub fn render(m: &Island, text: &mut Text, scale: f32) -> (Pixmap, Frame) {
 /// The frame size (logical) a given island size needs.
 pub fn frame_size(m: &Island, w: f32, h: f32) -> (f32, f32) {
     let top = if m.cfg.shape == Shape::Notch { 0.0 } else { 8.0 };
-    (w + SHADOW_PAD * 2.0, top + h + SHADOW_PAD + 6.0)
+    let pad = SHADOW_PAD.max(if m.expanded { 0.0 } else { m.side_room() + 12.0 });
+    (w + pad * 2.0, top + h + SHADOW_PAD + 6.0)
 }
 
 fn frame_box(m: &Island, min: (f32, f32)) -> (f32, f32) {
@@ -61,21 +57,37 @@ pub fn draw(m: &Island, text: &mut Text, scale: f32, min: (f32, f32), mut pm: Pi
     let (fw0, _) = frame_size(m, w, h);
     let (fw, _) = frame_box(m, min);
     let mut hits = Vec::new();
-    let x = SHADOW_PAD + ((fw - fw0) / 2.0 * scale).round() / scale;
+    let x = (fw0 - w) / 2.0 + ((fw - fw0) / 2.0 * scale).round() / scale;
     let body = Hit { x, y: top, w, h };
     let alpha = m.shape.content.value.clamp(0.0, 1.0);
     // Tall bodies fade from lit ink to near-black; the small pill stays flat.
     let tall = ((h - 50.0) / 90.0).clamp(0.0, 1.0);
-    let mut lit = mix(INK_COMPACT, INK_TOP, tall);
+    let ink = ink_of(&m.cfg.ink);
+    let mut lit = mix(ink.pill, ink.top, tall);
     if !m.expanded && m.hover.is_some() {
         // The closed island answers the mouse: it can be opened.
         lit = mix(lit, (120, 128, 142, 255), if m.compact() == Compact::Idle { 0.05 } else { 0.16 });
     }
+    let mut lit_right = lit;
     let mut lift = (h * 0.6).clamp(12.0, 170.0);
-    if m.expanded && m.tab == Tab::Music && m.media.available {
-        // The album's colour washes down behind the player.
-        lit = mix(lit, m.media.accent(), 0.24 * alpha);
-        lift += (h * 0.9 - lift) * alpha;
+    if m.expanded {
+        // Every section has its own light from above; music brings the album's.
+        let (left, right, much) = match m.tab {
+            Tab::Music if m.media.available => {
+                let (a, b) = m.media.wash.unwrap_or((m.media.accent(), m.media.accent()));
+                (a, b, 0.40)
+            }
+            Tab::Today => {
+                let sky = super::sky::light_of(m);
+                (sky, mix(sky, (120, 90, 200, 255), 0.35), 0.26)
+            }
+            Tab::Focus if m.focus.phase == Phase::Break => (MINT, (90, 170, 230, 255), 0.13),
+            Tab::Focus => ((255, 150, 84, 255), (240, 110, 130, 255), 0.17),
+            _ => (WHITE, WHITE, 0.0),
+        };
+        lit_right = mix(lit, right, much * alpha);
+        lit = mix(lit, left, much * alpha);
+        lift += (h * 0.8 - lift) * alpha;
     }
     draw_body(&mut pm, scale, &Body {
         x,
@@ -85,7 +97,8 @@ pub fn draw(m: &Island, text: &mut Text, scale: f32, min: (f32, f32), mut pm: Pi
         r: m.shape.r.value,
         notch,
         top: lit,
-        bottom: mix(INK_COMPACT, INK_BOTTOM, tall),
+        top_right: lit_right,
+        bottom: mix(ink.pill, ink.bottom, tall),
         lift,
         shadow: if m.expanded { 1.25 } else { 0.9 },
         spread: 20.0,
@@ -101,6 +114,11 @@ pub fn draw(m: &Island, text: &mut Text, scale: f32, min: (f32, f32), mut pm: Pi
     }
     draw_breath(ui.c, m, x, top, w, h);
     if !m.expanded {
+        for (i, b) in m.bubbles.iter().enumerate() {
+            if b.grow.value > 0.02 {
+                bubble(&mut ui, m, b, i == 0, x, top, w, h, notch);
+            }
+        }
         // Compact content hits must win over the generic expand hit.
         ui.hits.insert(0, (body, Action::Expand));
     } else if let Some((h, _)) = m.focus_at.and_then(|i| hits.get(i)) {
@@ -108,6 +126,81 @@ pub fn draw(m: &Island, text: &mut Text, scale: f32, min: (f32, f32), mut pm: Pi
         c.stroke_rect(h.x - 2.0, h.y - 2.0, h.w + 4.0, h.h + 4.0, 12.0_f32.min(h.h / 2.0 + 2.0), 2.0, MINT);
     }
     Frame { hits, body }
+}
+
+/// A small round companion of the closed island. It swells beside it and
+/// keeps one thing in sight: how much time is left, how far a build is.
+#[allow(clippy::too_many_arguments)]
+fn bubble(ui: &mut Ui, m: &Island, b: &Bubble, right: bool, x: f32, y: f32, w: f32, h: f32, notch: bool) {
+    let grow = b.grow.value.clamp(0.0, 1.15);
+    // It swells in its own place, so it never covers the island.
+    let d = BUBBLE * grow;
+    let r = d / 2.0;
+    let out = BUBBLE_GAP + BUBBLE / 2.0;
+    let cx = if right { x + w + out } else { x - out };
+    let cy = y + h.min(48.0) / 2.0 + if notch { 3.0 } else { 0.0 };
+    let show = ((grow - 0.45) / 0.55).clamp(0.0, 1.0);
+    let ink = ink_of(&m.cfg.ink);
+    let hot = ui.hovered(cx - r, cy - r, d, d);
+    ui.c.shadow(cx, cy + 3.0, r * 0.9, 10.0, 0.20 * show);
+    ui.c.circle(cx, cy, r, if hot { mix(ink.pill, (120, 128, 142, 255), 0.2) } else { ink.pill });
+    ui.c.ring(cx, cy, r - 0.4, 0.8, (255, 255, 255, 22));
+    let a = |c: Color| with_alpha(c, show);
+    let ring = |ui: &mut Ui, frac: f32, col: Color| {
+        ui.c.ring(cx, cy, r - 4.6, 2.2, a((255, 255, 255, 30)));
+        ui.c.arc(cx, cy, r - 4.6, 0.0, std::f32::consts::TAU * frac.clamp(0.0, 1.0), 2.4, a(col));
+    };
+    match b.what {
+        Compact::Focus => {
+            let left = m.focus.remaining(m.now);
+            ring(ui, (left / m.focus.total.max(1.0)) as f32, if m.focus.phase == Phase::Work { AMBER } else { MINT });
+            let n = if left > 60.0 { (left / 60.0).ceil() } else { left.ceil() };
+            ui.c.text_ex(&format!("{n:.0}"), cx - r, cy, d, if n >= 100.0 { 9.5 } else { 11.5 }, Weight::Bold, -0.01, a(TEXT), Align::Center, None);
+        }
+        Compact::Media => {
+            let ar = r - 4.0;
+            match &m.media.art {
+                Some(p) => ui.c.picture(p, cx - ar, cy - ar, ar * 2.0, ar * 2.0, ar, show),
+                None => icons::draw(ui.c, Icon::Music, cx, cy, 13.0, a(m.media.accent())),
+            }
+        }
+        Compact::Activity => match m.activity.as_ref().and_then(|x| x.progress) {
+            Some(p) => {
+                ring(ui, p as f32 / 100.0, MINT);
+                ui.c.text_ex(&p.min(100).to_string(), cx - r, cy, d, if p >= 100 { 9.5 } else { 11.5 }, Weight::Bold, -0.01, a(TEXT), Align::Center, None);
+            }
+            None if m.activity.is_some() => {
+                ring(ui, 0.28, MINT);
+                icons::draw(ui.c, Icon::Pulse, cx, cy, 11.0, a(MINT));
+            }
+            None => icons::draw(ui.c, Icon::Check, cx, cy, 14.0, a(MINT)),
+        },
+        Compact::Download => {
+            icons::draw(ui.c, Icon::Download, cx, cy, 14.0, a(BLUE));
+            if m.downloads.len() > 1 {
+                ui.c.circle(cx + r * 0.62, cy - r * 0.62, 6.5, a(BLUE));
+                ui.c.text(&m.downloads.len().min(9).to_string(), cx + r * 0.62 - 7.0, cy - r * 0.62, 14.0, 9.0, Weight::Bold, a((10, 16, 30, 255)), Align::Center);
+            }
+        }
+        Compact::Watch => {
+            let i = m.cfg.pulse_watch.unwrap_or(0).min(2);
+            let low = m.pulse[i].lowest(crate::pulse::now()).map_or(100, |w| w.left);
+            ring(ui, low as f32 / 100.0, if low <= m.cfg.pulse_alert { AMBER } else { MINT });
+            let (icon, col) = look([ToastKind::Codex, ToastKind::Claude, ToastKind::Agent][i]);
+            icons::draw(ui.c, icon, cx, cy, 12.0, a(col));
+        }
+        Compact::Agent => {
+            let slot = m.agents.iter().find(|s| s.busy).map_or(crate::live::CLAUDE, |s| s.slot);
+            let (icon, col) = look(if slot == crate::live::CODEX { ToastKind::Codex } else { ToastKind::Claude });
+            icons::draw(ui.c, icon, cx, cy, 16.0, a(col));
+            ui.c.circle(cx + r * 0.62, cy + r * 0.62, 4.6, a(ink.pill));
+            ui.c.circle(cx + r * 0.62, cy + r * 0.62, 3.0, a(MINT));
+        }
+        _ => icons::draw(ui.c, Icon::Copy, cx, cy, 14.0, a(MINT)),
+    }
+    if let Some(t) = b.what.tab().filter(|_| b.grow.target > 0.0) {
+        ui.hit(cx - r - 2.0, cy - r - 2.0, d + 4.0, d + 4.0, Action::Tab(t));
+    }
 }
 
 /// The breath line: a soft glow along the bottom edge. It shows progress for
@@ -240,7 +333,7 @@ fn draw_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: 
             }
         }
         Compact::Download => {
-            let d = &m.downloads[0];
+            let Some(d) = m.downloads.first() else { return };
             let (name, state) = download_text(d, en);
             ui.c.circle(x + 26.0, cy, 14.0, a(with_alpha(BLUE, 0.18)));
             icons::draw(ui.c, Icon::Download, x + 26.0, cy, 14.0, a(BLUE));
@@ -261,7 +354,7 @@ fn draw_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: 
             ui.c.text_ex(&mmss(left), x, cy, w - 16.0, 15.0, Weight::Heavy, 0.0, a(TEXT), Align::Right, None);
         }
         Compact::Watch => {
-            let i = m.cfg.pulse_watch.unwrap_or(0);
+            let i = m.cfg.pulse_watch.unwrap_or(0).min(2);
             let s = &m.pulse[i];
             let low = s.lowest(crate::pulse::now());
             let col = match low {
@@ -285,9 +378,25 @@ fn draw_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: 
             };
             ui.c.text(&label, x, cy, w - 16.0, 14.0, Weight::Heavy, a(col), Align::Right);
         }
+        Compact::Drop => {
+            let n = m.dropping.unwrap_or(1);
+            ui.c.rect(x + 10.0, y + 10.0, w - 20.0, h - 20.0, 20.0, a(with_alpha(MINT, 0.10)));
+            ui.c.stroke_rect(x + 10.0, y + 10.0, w - 20.0, h - 20.0, 20.0, 1.4, a(with_alpha(MINT, 0.55)));
+            icons::draw(ui.c, Icon::Tray, x + 48.0, cy, 26.0, a(MINT));
+            let head = if n > 1 { format!("{} {n} {}", l(en, "Drop", "Lepas"), l(en, "files", "file")) } else { l(en, "Drop it here", "Lepas di sini").into() };
+            ui.c.text(&head, x + 80.0, cy - 9.0, w - 104.0, 15.0, Weight::Bold, a(TEXT), Align::Left);
+            ui.c.text(l(en, "Kept on the shelf, for any app or phone", "Disimpan di rak, untuk aplikasi atau HP"), x + 80.0, cy + 11.0, w - 100.0, 11.0, Weight::Medium, a(TEXT_2), Align::Left);
+        }
+        Compact::Agent | Compact::Copied => {}
         Compact::Toast => {
             if let Some(t) = &m.toast {
-                badge(ui, t.kind, x + 16.0, cy - 21.0, 42.0, alpha);
+                match &t.icon {
+                    Some(p) => {
+                        ui.c.rect(x + 16.0, cy - 21.0, 42.0, 42.0, 14.0, a(SURFACE));
+                        ui.c.picture(p, x + 23.0, cy - 14.0, 28.0, 28.0, 6.0, alpha);
+                    }
+                    None => badge(ui, t.kind, x + 16.0, cy - 21.0, 42.0, alpha),
+                }
                 if t.long() {
                     ui.c.text(&t.title, x + 70.0, cy - 21.0, w - 92.0, 14.0, Weight::Bold, a(TEXT), Align::Left);
                     wrap(ui.c, &t.body, x + 70.0, cy + 1.0, w - 92.0, 12.0, 17.0, 2, a(TEXT_2));
@@ -361,8 +470,8 @@ fn draw_media_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, a
     let tw = w - 44.0 - 44.0;
     let lyric = m.sung_line();
     if let Some(i) = lyric {
-        let line = &m.lyrics.lines[i].text;
-        let shown = if crate::lyrics::is_instrumental(line) { "♪".to_string() } else { line.clone() };
+        let line = m.lyrics.lines.get(i).map_or("", |l| l.text.as_str());
+        let shown = if crate::lyrics::is_instrumental(line) { "♪".to_string() } else { line.to_string() };
         let t = m.lyric_anim.value.clamp(0.0, 1.0);
         let slide = (1.0 - t) * 8.0;
         let tr = if m.cfg.translate { m.lyrics.translated.get(i).filter(|s| !s.is_empty()) } else { None };

@@ -137,6 +137,31 @@ pub fn battery() -> Option<(u8, bool)> {
     }
 }
 
+/// Free and whole size of the Windows disk, in GB.
+pub fn disk() -> (f32, f32) {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let root = super::util::wide(&format!("{}\\", std::env::var("SystemDrive").unwrap_or("C:".into())));
+    let (mut free, mut all) = (0u64, 0u64);
+    unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut all, std::ptr::null_mut()) };
+    (free as f32 / 1e9, all as f32 / 1e9)
+}
+
+/// Bytes received and sent by the network cards since Windows started.
+pub fn traffic() -> (u64, u64) {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+    unsafe {
+        let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut t) != 0 || t.is_null() {
+            return (0, 0);
+        }
+        let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+        // Real cards only: the filters on top of them count the same bytes.
+        let out = rows.iter().filter(|r| r.InterfaceAndOperStatusFlags._bitfield & 3 == 1).fold((0u64, 0u64), |s, r| (s.0 + r.InOctets, s.1 + r.OutOctets));
+        FreeMibTable(t as *const _);
+        out
+    }
+}
+
 pub fn uptime_h() -> f32 {
     unsafe { GetTickCount64() as f32 / 3_600_000.0 }
 }

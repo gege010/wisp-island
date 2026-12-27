@@ -34,6 +34,25 @@ pub struct Settings {
     pub privacy_dots: bool,
     pub focus_minutes: u32,
     pub break_minutes: u32,
+    /// The next part (focus or break) starts by itself.
+    pub focus_auto: bool,
+    /// A soft sound when a part is over.
+    pub focus_sound: bool,
+    /// Keep a history of what is copied.
+    pub clipboard: bool,
+    /// Confirm a copy with a small bubble beside the island.
+    pub copy_bubble: bool,
+    /// Show a working agent as a small bubble.
+    pub agent_bubble: bool,
+    /// Show the banners of other apps in the island.
+    pub app_banners: bool,
+    /// The mouse wheel over the closed island changes the volume.
+    pub wheel_volume: bool,
+    /// Colour of the island, one of `theme::INKS`.
+    pub ink: String,
+    /// Size of the island in percent.
+    pub size: u32,
+    pub air_quality: bool,
     pub voice: bool,
     pub voice_model: String,
     pub voice_language: String,
@@ -88,6 +107,16 @@ impl Default for Settings {
             privacy_dots: true,
             focus_minutes: 25,
             break_minutes: 5,
+            focus_auto: false,
+            focus_sound: true,
+            clipboard: true,
+            copy_bubble: true,
+            agent_bubble: true,
+            app_banners: false,
+            wheel_volume: true,
+            ink: "obsidian".into(),
+            size: 100,
+            air_quality: true,
             voice: false,
             voice_model: "base".into(),
             voice_language: "auto".into(),
@@ -160,11 +189,17 @@ impl Settings {
         if !matches!(self.language.as_str(), "id" | "en") {
             self.language = "id".into();
         }
-        if !matches!(self.focus_minutes, 5..=120) {
+        if !matches!(self.focus_minutes, 1..=180) {
             self.focus_minutes = 25;
         }
         if !matches!(self.break_minutes, 1..=60) {
             self.break_minutes = 5;
+        }
+        if !crate::theme::INKS.iter().any(|i| i.key == self.ink) {
+            self.ink = "obsidian".into();
+        }
+        if !matches!(self.size, 80..=150) {
+            self.size = 100;
         }
         if !matches!(self.voice_model.as_str(), "base" | "small") {
             self.voice_model = "base".into();

@@ -159,6 +159,14 @@ pub fn zone_offset(key: &str) -> Option<i32> {
     None
 }
 
+/// The first day of the week in this Windows, 0 for Sunday.
+pub fn week_start() -> u32 {
+    use windows_sys::Win32::Globalization::*;
+    let mut v = 6u32;
+    unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, &mut v as *mut u32 as *mut u16, 2) };
+    (v + 1) % 7
+}
+
 pub fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;

@@ -6,6 +6,7 @@ mod agents;
 mod anim;
 mod bench;
 mod cli;
+mod clip;
 mod config;
 mod cover;
 mod day;
@@ -54,7 +55,10 @@ fn run(args: cli::Args) -> Result<(), String> {
     let crash = dir.join("crash.log");
     std::panic::set_hook(Box::new(move |info| {
         let _ = std::fs::create_dir_all(crash.parent().unwrap_or(std::path::Path::new(".")));
-        let _ = std::fs::write(&crash, format!("Wisp {} crashed: {info}\n", env!("CARGO_PKG_VERSION")));
+        // The newest problems, with what the island showed; no personal data.
+        let old = std::fs::read_to_string(&crash).unwrap_or_default();
+        let keep = old.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().fold(String::new(), |s, l| s + l + "\n");
+        let _ = std::fs::write(&crash, format!("{keep}[{}] Wisp {}: {info}\n", pulse::now(), env!("CARGO_PKG_VERSION")));
         eprintln!("{info}");
     }));
     if let Some(scale) = args.bench_render {

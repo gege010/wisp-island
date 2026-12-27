@@ -179,7 +179,7 @@ impl Voice {
     }
 
     pub fn busy(&self) -> bool {
-        !matches!(*self.state.lock().unwrap(), State::Idle)
+        !matches!(*self.state.lock().unwrap_or_else(|e| e.into_inner()), State::Idle)
     }
 
     /// Ends the recording and writes what was said.
@@ -195,7 +195,7 @@ impl Voice {
 
     /// Runs `work` on its own thread; the island follows along through `state`.
     fn spawn(&self, first: State, work: impl FnOnce(&dyn Fn(State)) -> State + Send + 'static) {
-        *self.state.lock().unwrap() = first;
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = first;
         let (state, hwnd, msg) = (self.state.clone(), self.hwnd, self.msg);
         let _ = std::thread::Builder::new().name("wisp-voice".into()).spawn(move || {
             let set = |s: State| {
@@ -204,7 +204,7 @@ impl Voice {
                 }
                 post(hwnd as HWND, msg, 0, 0);
             };
-            let end = work(&set);
+            let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&set))).unwrap_or_else(|_| State::Failed("Voice typing stopped unexpectedly. Try again.".into()));
             set(end);
         });
     }
@@ -460,12 +460,45 @@ pub fn mask_alt() {
 /// Types into the window in front, or into `target` when Wisp itself is in
 /// front. False when no window can take the text.
 fn type_text(target: usize, text: &str) -> bool {
+    let Some(real) = reach(target) else { return false };
+    if !real {
+        return true;
+    }
+    let mut keys = Vec::with_capacity(text.len() * 2 + 2);
+    for unit in text.encode_utf16().chain([' ' as u16]) {
+        keys.push(key(0, unit, KEYEVENTF_UNICODE));
+        keys.push(key(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+    // Small portions: some apps lose keys when hundreds arrive at once.
+    keys.chunks(40).all(|c| {
+        let ok = send(c);
+        std::thread::sleep(std::time::Duration::from_millis(6));
+        ok
+    })
+}
+
+/// Presses Ctrl+V in `target`, which was in front before Wisp.
+pub fn paste_into(target: usize) -> bool {
+    match reach(target) {
+        Some(true) => {
+            let v = VK_V;
+            send(&[key(VK_CONTROL, 0, 0), key(v, 0, 0), key(v, 0, KEYEVENTF_KEYUP), key(VK_CONTROL, 0, KEYEVENTF_KEYUP)])
+        }
+        Some(false) => true,
+        None => false,
+    }
+}
+
+/// Brings `target` to the front if Wisp is there now, and waits until keys can
+/// be sent. None when no window can take them; Some(false) in the build's test,
+/// which never types into someone's window.
+fn reach(target: usize) -> Option<bool> {
     let nap = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
     unsafe {
         let mut to = front_window();
         if to == 0 {
             if target == 0 || IsWindow(target as HWND) == 0 {
-                return false;
+                return None;
             }
             SetForegroundWindow(target as HWND);
             for _ in 0..10 {
@@ -476,12 +509,12 @@ fn type_text(target: usize, text: &str) -> bool {
                 }
             }
             if to != target {
-                return false;
+                return None;
             }
         }
         // The build's own test never types into someone's window.
         if std::env::var_os("WISP_VOICE_WAV").is_some() && to != target {
-            return true;
+            return Some(false);
         }
         // Windows drops keys sent to a program run as administrator without
         // saying so; such a program does not let itself be opened either.
@@ -489,7 +522,7 @@ fn type_text(target: usize, text: &str) -> bool {
         GetWindowThreadProcessId(to as HWND, &mut pid);
         let p = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
         if p.is_null() {
-            return false;
+            return None;
         }
         CloseHandle(p);
         // A shortcut key still held down would turn letters into commands.
@@ -500,17 +533,7 @@ fn type_text(target: usize, text: &str) -> bool {
             }
             nap(25);
         }
-        let mut keys = Vec::with_capacity(text.len() * 2 + 2);
-        for unit in text.encode_utf16().chain([' ' as u16]) {
-            keys.push(key(0, unit, KEYEVENTF_UNICODE));
-            keys.push(key(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-        }
-        // Small portions: some apps lose keys when hundreds arrive at once.
-        keys.chunks(40).all(|c| {
-            let ok = send(c);
-            nap(6);
-            ok
-        })
+        Some(true)
     }
 }
 

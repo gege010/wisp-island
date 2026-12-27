@@ -93,6 +93,33 @@ impl Ui<'_, '_> {
         }
     }
 
+    /// A slider with a symbol; the host turns presses on it into a value.
+    pub fn slider(&mut self, x: f32, cy: f32, w: f32, frac: f32, color: Color, a: Action) {
+        let hot = self.hovered(x, cy - 12.0, w, 24.0);
+        let h = if hot { 8.0 } else { 6.0 };
+        self.bar(x, cy - h / 2.0, w, h, frac, color, None);
+        let kx = x + (w * frac.clamp(0.0, 1.0)).clamp(7.0, (w - 7.0).max(7.0));
+        self.c.circle(kx, cy + 1.0, 7.6, (0, 0, 0, 60));
+        self.c.circle(kx, cy, 7.0, color);
+        self.hit(x, cy - 12.0, w, 24.0, a);
+    }
+
+    /// "−  25 min  +"
+    #[allow(clippy::too_many_arguments)]
+    pub fn stepper(&mut self, x: f32, y: f32, w: f32, h: f32, value: &str, less: Action, more: Action, alpha: f32) {
+        self.c.rect(x, y, w, h, h * 0.42, with_alpha(SURFACE, alpha));
+        for (bx, icon, a) in [(x, Icon::Minus, less), (x + w - h, Icon::Plus, more)] {
+            let hov = self.hovered(bx, y, h, h);
+            if hov {
+                let (gx, gy, gw, gh) = self.give(bx + 2.0, y + 2.0, h - 4.0, h - 4.0);
+                self.c.rect(gx, gy, gw, gh, (h - 4.0) * 0.42, with_alpha(SURFACE_HI, alpha));
+            }
+            icons::draw(self.c, icon, bx + h / 2.0, y + h / 2.0, h * 0.4, with_alpha(if hov { TEXT } else { TEXT_2 }, alpha));
+            self.hit(bx, y, h, h, a);
+        }
+        self.c.text(value, x + h, y + h / 2.0, w - h * 2.0, 13.5, Weight::Bold, with_alpha(TEXT, alpha), Align::Center);
+    }
+
     pub fn chip(&mut self, x: f32, y: f32, label: &str, color: Color) -> f32 {
         let w = self.c.measure(label, 10.5, Weight::Semibold) + 14.0;
         self.c.rect(x, y, w, 18.0, 9.0, with_alpha(color, 0.16));

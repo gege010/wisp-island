@@ -223,22 +223,138 @@ fn clean_title(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(120).collect::<String>().trim().to_string()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// One hour of the forecast.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hour {
+    pub hour: u8,
+    pub temp: f32,
+    pub code: u16,
+    /// Chance of rain in percent.
+    pub rain: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Weather {
     pub temp: f32,
     pub rain_mm: f32,
     pub code: u16,
+    pub feels: f32,
+    pub humidity: u8,
+    /// Wind in km/h.
+    pub wind: f32,
+    pub high: f32,
+    pub low: f32,
+    /// The next hours, the current one first; `ahead` of them are filled.
+    pub hours: [Hour; 8],
+    pub ahead: usize,
+    /// US air quality index and fine dust in µg/m³.
+    pub air: Option<(u16, f32)>,
+}
+
+/// A word for a US air quality index, and how bad it is (0 to 4).
+pub fn air_word(aqi: u16, en: bool) -> (&'static str, usize) {
+    let (i, e, d) = match aqi {
+        0..=50 => (0, "Good", "Baik"),
+        51..=100 => (1, "Moderate", "Sedang"),
+        101..=150 => (2, "Bad if sensitive", "Kurang baik"),
+        151..=200 => (3, "Unhealthy", "Tidak sehat"),
+        _ => (4, "Very unhealthy", "Sangat tidak sehat"),
+    };
+    (if en { e } else { d }, i)
+}
+
+pub fn air_url(c: &City) -> String {
+    format!("https://air-quality-api.open-meteo.com/v1/air-quality?latitude={:.1}&longitude={:.1}&current=us_aqi,pm2_5", c.lat, c.lon)
+}
+
+pub fn parse_air(v: &serde_json::Value) -> Option<(u16, f32)> {
+    let cur = v.get("current")?;
+    let aqi = cur.get("us_aqi")?.as_f64()?;
+    let dust = cur.get("pm2_5").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    (0.0..2000.0).contains(&aqi).then_some((aqi as u16, dust.clamp(0.0, 5000.0) as f32))
+}
+
+pub fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Day of the week, 0 for Sunday.
+pub fn weekday(y: i32, m: u32, d: u32) -> u32 {
+    // 1 January 2000 was a Saturday; the count starts half a day later.
+    ((days_j2000(y, m, d) + 0.5).round() as i64 + 6).rem_euclid(7) as u32
+}
+
+/// `month` months away from a month.
+pub fn month_after(y: i32, m: u32, by: i32) -> (i32, u32) {
+    let n = y * 12 + m as i32 - 1 + by;
+    (n.div_euclid(12), n.rem_euclid(12) as u32 + 1)
+}
+
+/// The moon's age as a part of its month: 0 new, 0.5 full.
+pub fn moon(y: i32, m: u32, d: u32) -> f32 {
+    // New moon on 6 January 2000, 18:14 UTC; seen at noon.
+    ((days_j2000(y, m, d) + 0.5 - 5.26) / 29.530_588).rem_euclid(1.0) as f32
+}
+
+pub fn moon_word(age: f32, en: bool) -> &'static str {
+    let names = [
+        ("New moon", "Bulan baru"),
+        ("Waxing crescent", "Sabit muda"),
+        ("First quarter", "Paruh awal"),
+        ("Waxing gibbous", "Cembung awal"),
+        ("Full moon", "Purnama"),
+        ("Waning gibbous", "Cembung akhir"),
+        ("Last quarter", "Paruh akhir"),
+        ("Waning crescent", "Sabit tua"),
+    ];
+    let (e, i) = names[((age * 8.0 + 0.5) as usize) % 8];
+    if en { e } else { i }
+}
+
+pub fn month_name(m: u32, en: bool) -> &'static str {
+    let en_ = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let id = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
+    let i = (m.clamp(1, 12) - 1) as usize;
+    if en { en_[i] } else { id[i] }
 }
 
 pub fn weather_url(c: &City) -> String {
-    format!("https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,precipitation,weather_code&timezone=auto", c.lat, c.lon)
+    format!("https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,precipitation,weather_code,apparent_temperature,relative_humidity_2m,wind_speed_10m&hourly=temperature_2m,weather_code,precipitation_probability&daily=temperature_2m_max,temperature_2m_min&forecast_days=2&timezone=auto", c.lat, c.lon)
 }
 
 pub fn parse_weather(v: &serde_json::Value) -> Option<Weather> {
     let cur = v.get("current")?;
     let temp = cur.get("temperature_2m")?.as_f64()?;
+    let num = |x: Option<&serde_json::Value>| x.and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+    let first = |k: &str| num(v.get("daily").and_then(|d| d.get(k)).and_then(|a| a.get(0)));
+    let mut hours = [Hour::default(); 8];
+    let mut ahead = 0;
+    // Hours come as "2026-12-27T13:00" in the city's own time.
+    if let (Some(now), Some(h)) = (cur.get("time").and_then(|t| t.as_str()), v.get("hourly")) {
+        let times = h.get("time").and_then(|t| t.as_array()).map(Vec::as_slice).unwrap_or_default();
+        let now = now.get(..13).unwrap_or(now);
+        let at = |k: &str, i: usize| num(h.get(k).and_then(|a| a.get(i)));
+        for (i, t) in times.iter().enumerate().filter(|(_, t)| t.as_str().is_some_and(|t| t >= now)).take(8) {
+            let hour = t.as_str().and_then(|t| t.get(11..13)).and_then(|t| t.parse().ok()).unwrap_or(0);
+            hours[ahead] = Hour { hour, temp: at("temperature_2m", i), code: at("weather_code", i) as u16, rain: at("precipitation_probability", i) as u8 };
+            ahead += 1;
+        }
+    }
     (-80.0..70.0).contains(&temp).then(|| Weather {
         temp: temp as f32,
+        feels: cur.get("apparent_temperature").and_then(|x| x.as_f64()).unwrap_or(temp) as f32,
+        humidity: num(cur.get("relative_humidity_2m")) as u8,
+        wind: num(cur.get("wind_speed_10m")),
+        high: first("temperature_2m_max"),
+        low: first("temperature_2m_min"),
+        hours,
+        ahead,
+        air: None,
         rain_mm: cur.get("precipitation").and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 500.0) as f32,
         code: cur.get("weather_code").and_then(|x| x.as_u64()).unwrap_or(0).min(99) as u16,
     })
@@ -273,6 +389,32 @@ pub fn weather_word(code: u16, en: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_and_moon() {
+        assert_eq!(weekday(2026, 12, 27), 0);
+        assert_eq!(weekday(2024, 2, 29), 4);
+        assert_eq!(weekday(2000, 1, 1), 6);
+        assert_eq!((days_in_month(2024, 2), days_in_month(2100, 2), days_in_month(2026, 11)), (29, 28, 30));
+        assert_eq!(month_after(2026, 12, 1), (2027, 1));
+        assert_eq!(month_after(2026, 1, -13), (2024, 12));
+        assert_eq!(moon_word(moon(2026, 12, 24), true), "Full moon");
+        assert_eq!(moon_word(moon(2026, 8, 12), true), "New moon");
+    }
+
+    #[test]
+    fn forecast_starts_now() {
+        let times: Vec<String> = (0..48).map(|h| format!("2026-12-{}T{:02}:00", 27 + h / 24, h % 24)).collect();
+        let v = serde_json::json!({
+            "current": {"time": "2026-12-27T22:15", "temperature_2m": 28.4, "weather_code": 61, "relative_humidity_2m": 80, "wind_speed_10m": 9.5, "apparent_temperature": 33.0},
+            "hourly": {"time": times, "temperature_2m": (0..48).collect::<Vec<_>>(), "weather_code": vec![3; 48], "precipitation_probability": vec![40; 48]},
+            "daily": {"temperature_2m_max": [32.0], "temperature_2m_min": [24.5]}
+        });
+        let w = parse_weather(&v).unwrap();
+        assert_eq!((w.ahead, w.hours[0].hour, w.hours[2].hour, w.hours[2].temp), (8, 22, 0, 24.0));
+        assert_eq!((w.humidity, w.high, w.low, w.feels), (80, 32.0, 24.5, 33.0));
+        assert_eq!(parse_air(&serde_json::json!({"current": {"us_aqi": 162, "pm2_5": 71.2}})), Some((162, 71.2)));
+    }
 
     #[test]
     fn sunrise_and_sunset() {

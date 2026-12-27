@@ -85,8 +85,19 @@ impl Picture {
 
     /// Average colour, nudged toward a lively accent for UI tinting.
     pub fn accent(&self) -> Color {
+        self.average(0.0, 1.0)
+    }
+
+    /// The colours of the left and the right part, for a wash of light.
+    pub fn sides(&self) -> (Color, Color) {
+        (self.average(0.0, 0.42), self.average(0.58, 1.0))
+    }
+
+    fn average(&self, from: f32, to: f32) -> Color {
         let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
-        for p in self.pm.pixels().iter().step_by(7) {
+        let w = self.pm.width() as usize;
+        let cols = (w as f32 * from) as usize..=(w as f32 * to) as usize;
+        for (_, p) in self.pm.pixels().iter().enumerate().step_by(7).filter(|(i, _)| cols.contains(&(i % w))) {
             let c = p.demultiply();
             let (cr, cg, cb) = (c.blue() as i32, c.green() as i32, c.red() as i32);
             let max = cr.max(cg).max(cb);
@@ -149,7 +160,14 @@ impl<'a> Canvas<'a> {
     pub fn glow_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, cx: f32, cy: f32, radius: f32, c: Color) {
         let at = Point::from_xy(cx, cy);
         let stops = vec![GradientStop::new(0.0, bgra(c)), GradientStop::new(0.4, bgra(with_alpha(c, 0.38))), GradientStop::new(1.0, bgra(with_alpha(c, 0.0)))];
-        self.shaded(x, y, w, h, r, RadialGradient::new(at, at, radius, stops, SpreadMode::Pad, Transform::identity()));
+        let shader = RadialGradient::new(at, at, radius, stops, SpreadMode::Pad, Transform::identity());
+        // Away from the round corners only the lit part needs drawing.
+        let (l, r2) = (x.max(cx - radius), (x + w).min(cx + radius));
+        if l >= x + r && r2 <= x + w - r && r2 > l {
+            let (t, b) = (y.max(cy - radius), (y + h).min(cy + radius));
+            return self.shaded(l, t, r2 - l, b - t, 0.0, shader);
+        }
+        self.shaded(x, y, w, h, r, shader);
     }
 
     fn shaded(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, shader: Option<Shader>) {
@@ -157,6 +175,21 @@ impl<'a> Canvas<'a> {
             let paint = Paint { shader, anti_alias: true, ..Paint::default() };
             self.pm.fill_path(&p, &paint, FillRule::Winding, self.t(), None);
         }
+    }
+
+    /// A soft shadow under a round thing.
+    pub fn shadow(&mut self, cx: f32, cy: f32, r: f32, spread: f32, strength: f32) {
+        let far = r + spread;
+        let at = Point::from_xy(cx, cy);
+        let edge = (r / far).clamp(0.0, 0.98);
+        let c = |a: f32| bgra((0, 0, 0, (a * strength * 255.0).clamp(0.0, 255.0) as u8));
+        let stops = vec![
+            GradientStop::new(0.0, c(1.0)),
+            GradientStop::new(edge, c(1.0)),
+            GradientStop::new(edge + (1.0 - edge) * 0.35, c(0.38)),
+            GradientStop::new(1.0, c(0.0)),
+        ];
+        self.shaded(cx - far, cy - far, far * 2.0, far * 2.0, far, RadialGradient::new(at, at, far, stops, SpreadMode::Pad, Transform::identity()));
     }
 
     pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Color) {
@@ -319,6 +352,8 @@ pub struct Body {
     /// Square top corners, attached to the screen edge.
     pub notch: bool,
     pub top: Color,
+    /// The top colour at the right end; the light runs from one to the other.
+    pub top_right: Color,
     pub bottom: Color,
     /// How far down the top colour reaches.
     pub lift: f32,
@@ -394,16 +429,37 @@ pub fn draw_body(pm: &mut PixmapMut, s: f32, b: &Body) {
         let t = t * t * (3.0 - 2.0 * t);
         let m = |a: u8, c: u8| a as f32 + (c as f32 - a as f32) * t;
         let base = [m(b.top.0, b.bottom.0), m(b.top.1, b.bottom.1), m(b.top.2, b.bottom.2)];
+        let far = [m(b.top_right.0, b.bottom.0), m(b.top_right.1, b.bottom.1), m(b.top_right.2, b.bottom.2)];
         // The rim catches more light near the top.
         let rim = 30.0 - 16.0 * ((fy - body_top) / body_h).clamp(0.0, 1.0);
         let line = &mut px[row * pw..(row + 1) * pw];
         let mid = pixel(-1.0e4, qy, sy, base, rim);
-        line[left..right].fill(mid);
+        let even = (0..3).all(|i| (base[i] - far[i]).abs() < 0.5);
+        if even || right <= left {
+            line[left..right].fill(mid);
+        } else {
+            // Colours run sideways in 16.16 steps; the last bits are spread
+            // over the pixels, so the wash shows no stripes.
+            let end = pixel(-1.0e4, qy, sy, far, rim);
+            let part = |p: u32, i: u32| ((p >> (i * 8)) & 255) as i32;
+            let n = (right - left) as i32;
+            let mut v = [0u32, 1, 2].map(|i| part(mid, i) << 16);
+            let step = [0u32, 1, 2].map(|i| ((part(end, i) - part(mid, i)) << 16) / n);
+            let alpha = mid & 0xFF00_0000;
+            for (i, p) in line[left..right].iter_mut().enumerate() {
+                let grain = ((i.wrapping_mul(40503) ^ row.wrapping_mul(30011)) & 0xFFFF) as i32;
+                let c = |v: i32| ((v + grain) >> 16).clamp(0, 255) as u32;
+                *p = c(v[0]) | c(v[1]) << 8 | c(v[2]) << 16 | alpha;
+                for (v, s) in v.iter_mut().zip(step) {
+                    *v += s;
+                }
+            }
+        }
         for (i, p) in line[first.min(left)..left].iter_mut().enumerate() {
             *p = pixel((((first + i) as f32 + 0.5) - cx).abs() - ix, qy, sy, base, rim);
         }
         for (i, p) in line[right..last].iter_mut().enumerate() {
-            *p = pixel((((right + i) as f32 + 0.5) - cx).abs() - ix, qy, sy, base, rim);
+            *p = pixel((((right + i) as f32 + 0.5) - cx).abs() - ix, qy, sy, far, rim);
         }
     }
 }

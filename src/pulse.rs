@@ -196,7 +196,8 @@ pub fn span_in(secs: u64, en: bool) -> String {
 /// The name of a quota window: "5h" is "5 jam" in Indonesian, where the
 /// letter h would be read as days.
 pub fn window_name(label: &str, en: bool) -> String {
-    let (n, unit) = label.split_at(label.len().saturating_sub(1));
+    // The last letter can take more than one byte.
+    let (n, unit) = label.split_at(label.char_indices().last().map_or(0, |(i, _)| i));
     if en || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
         return if !en && label == "Context" { "Konteks".into() } else { label.into() };
     }

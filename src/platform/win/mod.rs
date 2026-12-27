@@ -2,8 +2,11 @@
 //! model and the system services.
 
 mod audio;
+mod clipboard;
+mod dragdrop;
 mod hotspot;
 mod media;
+mod notify;
 mod setup;
 mod selftest;
 mod shell;
@@ -53,10 +56,13 @@ const APP_JOBS: u32 = WM_APP + 11;
 const APP_TRANSFER: u32 = WM_APP + 12;
 const APP_QUIT: u32 = WM_APP + 13;
 const APP_AGENTS: u32 = WM_APP + 14;
+const APP_BANNERS: u32 = WM_APP + 15;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TICK: usize = 1;
 const TIMER_SLOW: usize = 2;
 const TIMER_SELFTEST: usize = 3;
+/// Reads the clipboard a moment after it changed, when the app is done with it.
+const TIMER_CLIP: usize = 4;
 /// Small motions (music dots, spinners) run at this many frames a second.
 const AMBIENT_FPS: f64 = 30.0;
 /// An agent that worked at least this long gets a banner when it is done.
@@ -65,6 +71,7 @@ const HOTKEY_VOICE: i32 = 1;
 const HOTKEY_TOGGLE: i32 = 2;
 /// Escape, taken only while voice typing listens.
 const HOTKEY_CANCEL: i32 = 3;
+const HOTKEY_CLIP: i32 = 4;
 const REPO: &str = "gege010/wisp-island";
 
 /// Startup trace on stderr when WISP_TRACE is set, for diagnosing a window
@@ -140,6 +147,10 @@ enum Job {
     /// Something arrived from the phone: a file or a note.
     Received(bool, String),
     Installed(Result<PathBuf, String>),
+    /// A copied picture was saved: where, its preview, the app it came from.
+    Clip(Option<(crate::clip::What, (u32, u32, Vec<u8>))>, String),
+    /// The previous app did not take what was picked from the history.
+    NotPasted,
     Weather(Option<crate::day::Weather>),
 }
 
@@ -149,6 +160,7 @@ enum Deferred {
     AgentConnect(crate::agents::Kind),
     TrayMenu,
     PickShelfFile,
+    DragOut(dragdrop::Dropped),
     PickCodex,
     Import,
     Export,
@@ -222,23 +234,87 @@ struct App {
     weather_at: f64,
     weather_missed: u32,
     update_asset: Option<String>,
+    /// Tries left to read a clipboard that another program still holds.
+    clip_tries: u8,
+    banners: Arc<Mutex<notify::Out>>,
+    listener: Option<notify::Listener>,
+    /// Where the mouse button went down, until a drag begins.
+    down_at: Option<(f32, f32)>,
+    /// The volume slider is held.
+    turning: bool,
+    net: Option<(u64, u64, f64)>,
+    /// When something went wrong lately; see `App::recover`.
+    faults: Vec<f64>,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+/// Runs something on the app. A panic inside ends that one event, not Wisp:
+/// the island closes, forgets what it was doing and goes on.
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| {
         a.try_borrow_mut().ok().and_then(|mut g| {
-            g.as_mut().map(|app| {
+            g.as_mut().and_then(|app| {
                 // Events must see the real time even if nothing was drawn for a
                 // while; otherwise a new banner would already be over.
                 app.island.now = clock();
-                f(app)
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app))) {
+                    Ok(r) => Some(r),
+                    Err(_) => {
+                        app.recover();
+                        None
+                    }
+                }
             })
         })
     })
+}
+
+/// Tells the island that files are held over it (or no longer are).
+fn on_drag(n: Option<usize>) {
+    with_app(|a| {
+        a.island.dropping = n;
+        a.dirty = true;
+    });
+}
+
+fn dragging() -> bool {
+    with_app(|a| a.island.dropping.is_some()).unwrap_or(false)
+}
+
+fn on_drop(d: dragdrop::Dropped) {
+    with_app(|a| {
+        let en = a.island.en();
+        let mut shelf = a.shelf.lock().unwrap_or_else(|e| e.into_inner());
+        let (n, name) = match d {
+            // The first one ends up on top, as it was selected.
+            dragdrop::Dropped::Files(f) => {
+                let names: Vec<String> = f.iter().rev().filter_map(|p| shelf.add_file(p, false)).map(|i| i.name).collect();
+                (names.len(), names.last().cloned().unwrap_or_default())
+            }
+            dragdrop::Dropped::Text(t) => (1, shelf.add_note(&t, false).name),
+        };
+        drop(shelf);
+        a.sync_shelf();
+        match n {
+            0 => a.island.answer(ToastKind::Warn, l(en, "Not put on the shelf", "Tidak masuk rak"), l(en, "The shelf takes files, not folders", "Rak menerima file, bukan folder")),
+            1 => a.island.answer(ToastKind::File, l(en, "On the shelf", "Masuk ke rak"), &name),
+            _ => a.island.answer(ToastKind::File, l(en, "On the shelf", "Masuk ke rak"), &format!("{name} +{}", n - 1)),
+        }
+        if let Some(t) = a.island.toast.as_mut().filter(|t| t.kind == ToastKind::File) {
+            t.go = Some(Tab::Transfer);
+        }
+        a.dirty = true;
+    });
+}
+
+/// If Windows itself ends Wisp because of a fault in a driver or system part,
+/// it starts it again.
+fn restart_after_fault() {
+    use windows_sys::Win32::System::Recovery::{RESTART_NO_PATCH, RESTART_NO_REBOOT, RegisterApplicationRestart};
+    unsafe { RegisterApplicationRestart(wide("--background").as_ptr(), RESTART_NO_PATCH | RESTART_NO_REBOOT) };
 }
 
 pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), String> {
@@ -264,6 +340,9 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     let mut cfg = Settings::load(&dir);
     cfg.autostart = shell::autostart_enabled();
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if instance_suffix().is_empty() {
+        restart_after_fault();
+    }
     register_class(&island_class(), Some(island_proc), true);
     register_class(&wide(CLASS_SETTINGS), Some(settings_proc), false);
     let cname = island_class();
@@ -308,6 +387,7 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     island.choose_source();
     island.monitors = surface::monitor_rects().len();
     island.autostart = island.cfg.autostart;
+    island.clips = clipboard::load(&dir);
     let app = App {
         lyric_store: crate::lyrics::Store::new(&dir),
         voice: voice::Voice::new(&dir, h, APP_VOICE),
@@ -364,6 +444,13 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         weather_at: -10_000.0,
         weather_missed: 0,
         update_asset: None,
+        clip_tries: 0,
+        banners: Default::default(),
+        listener: None,
+        down_at: None,
+        turning: false,
+        net: None,
+        faults: Vec::new(),
     };
     trace("services started");
     APP.with(|a| *a.borrow_mut() = Some(app));
@@ -378,7 +465,12 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         }
     }
     shell::tray_add(hwnd, APP_TRAY, "Wisp");
+    dragdrop::register(hwnd as usize);
     with_app(|a| {
+        a.island.volume = a.audio.volume();
+        a.sync_shelf();
+        a.watch_clipboard();
+        a.watch_banners();
         a.update_monitor();
         a.apply_hotkeys();
         a.refresh_outputs();
@@ -403,7 +495,9 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     trace("message loop");
     message_loop();
     trace("message loop ended");
+    dragdrop::unregister(hwnd as usize);
     with_app(|a| {
+        clipboard::tidy(&a.dir, &a.island.clips, true);
         shell::tray_remove(a.hwnd);
         if let Some(s) = a.server.take() {
             s.stop();
@@ -552,6 +646,182 @@ fn watch_agents(hwnd: usize, out: Arc<Mutex<Option<crate::live::Report>>>) {
 }
 
 impl App {
+    /// After a panic: back to a plain closed island. If it keeps happening,
+    /// one fresh start.
+    fn recover(&mut self) {
+        let now = clock();
+        let i = &mut self.island;
+        let what = format!("  while showing {:?}, tab {:?}, open {}, width {:.0}, page {:?}\n", i.compact(), i.tab, i.expanded, i.shape.w.value, self.win.page);
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(self.dir.join("crash.log")) {
+            use std::io::Write;
+            let _ = f.write_all(what.as_bytes());
+        }
+        i.expanded = false;
+        i.hover = None;
+        i.scrub = None;
+        i.focus_at = None;
+        i.toast = None;
+        i.toasts.clear();
+        i.hud = None;
+        i.dropping = None;
+        i.scroll = 0;
+        self.down = None;
+        self.turning = false;
+        self.hits.clear();
+        self.hot = None;
+        self.dirty = true;
+        self.faults.retain(|t| now - t < 10.0);
+        self.faults.push(now);
+        if self.faults.len() > 5 {
+            shell::tray_remove(self.hwnd);
+            // A start that fails at once is not tried again and again.
+            if now - self.started > 30.0 {
+                let _ = std::process::Command::new(util::exe_path()).args(["--relaunch", "--background"]).spawn();
+            }
+            std::process::exit(3);
+        }
+    }
+
+    /// Follows the clipboard if the person wants a history.
+    fn watch_clipboard(&mut self) {
+        use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
+        unsafe {
+            RemoveClipboardFormatListener(self.hwnd);
+            UnregisterHotKey(self.hwnd, HOTKEY_CLIP);
+            self.win.clip_key_taken = false;
+            if self.island.cfg.clipboard && self.selftest.is_none() {
+                AddClipboardFormatListener(self.hwnd);
+                self.win.clip_key_taken = RegisterHotKey(self.hwnd, HOTKEY_CLIP, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_V as u32) == 0;
+            }
+        }
+        if !self.island.cfg.clipboard {
+            let gone = self.island.clips.clear();
+            forget_files(&gone);
+        }
+    }
+
+    fn read_clipboard(&mut self) {
+        match clipboard::read(self.hwnd) {
+            clipboard::Found::Busy if self.clip_tries > 0 => {
+                self.clip_tries -= 1;
+                unsafe { SetTimer(self.hwnd, TIMER_CLIP, 80, None) };
+            }
+            clipboard::Found::Busy | clipboard::Found::Nothing => {}
+            clipboard::Found::What(w, from) => self.keep_clip(w, from, None),
+            clipboard::Found::Picture(raw, from) => {
+                let dir = self.dir.clone();
+                self.spawn(move || {
+                    unsafe {
+                        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+                    }
+                    Job::Clip(clipboard::keep_picture(&dir, &raw), from)
+                });
+            }
+        }
+    }
+
+    fn keep_clip(&mut self, what: crate::clip::What, from: String, thumb: Option<Picture>) {
+        if !self.island.cfg.clipboard {
+            if let crate::clip::What::Picture { file, .. } = what {
+                forget_files(&[file]);
+            }
+            return;
+        }
+        let before = self.island.clips.items.first().map(|c| (c.id, c.at));
+        let gone = self.island.clips.add(what, from, thumb, crate::pulse::now());
+        forget_files(&gone);
+        let new = self.island.clips.items.first().map(|c| (c.id, c.at)) != before;
+        if new && self.island.cfg.copy_bubble {
+            self.island.copied_until = clock() + 1.8;
+        }
+        self.dirty = true;
+    }
+
+    /// Puts something from the history on the clipboard, and into the app the
+    /// person came from when they opened it with the shortcut.
+    fn use_clip(&mut self, id: u64) {
+        let en = self.island.en();
+        let Some(c) = self.island.clips.get(id) else { return };
+        if !clipboard::write(self.hwnd, &c.what) {
+            let gone = matches!(c.what, crate::clip::What::Files(_) | crate::clip::What::Picture { .. });
+            let why = if gone { l(en, "The file is no longer there", "File-nya sudah tidak ada") } else { l(en, "Another app is using the clipboard. Try again.", "Clipboard sedang dipakai aplikasi lain. Coba lagi.") };
+            self.island.answer(ToastKind::Warn, "Clipboard", why);
+            return;
+        }
+        let line = c.line.clone();
+        if self.island.clip_paste && self.last_front != 0 {
+            let to = self.last_front;
+            self.island.expanded = false;
+            self.island.clip_paste = false;
+            unsafe { SetForegroundWindow(to as HWND) };
+            let (jobs, h) = (self.jobs.clone(), self.hwnd as usize);
+            let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                if !voice::paste_into(to) {
+                    if let Ok(mut q) = jobs.lock() {
+                        q.push(Job::NotPasted);
+                    }
+                    post(h as HWND, APP_JOBS, 0, 0);
+                }
+            });
+        } else {
+            self.island.answer(ToastKind::Done, l(en, "Copied", "Disalin"), &line);
+        }
+    }
+
+    /// Follows the banners of other apps if the person asked for them.
+    fn watch_banners(&mut self) {
+        let on = self.island.cfg.app_banners && self.selftest.is_none();
+        if on && self.listener.is_none() {
+            self.listener = Some(notify::Listener::start(self.hwnd as usize, APP_BANNERS, self.banners.clone()));
+        } else if !on {
+            self.listener = None;
+        }
+    }
+
+    fn on_banners(&mut self) {
+        let en = self.island.en();
+        let got = self.banners.lock().map(|mut o| std::mem::take(&mut *o)).unwrap_or_default();
+        if got.refused {
+            self.island.cfg.app_banners = false;
+            self.listener = None;
+            self.save();
+            self.island.answer(ToastKind::Warn, l(en, "Windows banners", "Notifikasi Windows"), l(en, "Allow Wisp under Privacy, Notifications in Windows Settings", "Izinkan Wisp di Setelan Windows, Privasi, Notifikasi"));
+            util::shell_open("ms-settings:privacy-notifications");
+        }
+        for b in got.banners {
+            let icon = b.icon.and_then(|(w, h, px)| Picture::from_rgba(w, h, &px)).map(std::sync::Arc::new);
+            self.island.app_banner(&b.app, &b.title, &b.body, icon);
+        }
+        self.dirty = true;
+    }
+
+    /// The chosen size counts on top of the screen's own scale.
+    fn island_scale(&self) -> f32 {
+        surface::dpi_for_rect(&self.mon) * self.island.cfg.size as f32 / 100.0
+    }
+
+    fn open_clips(&mut self) {
+        if self.island.expanded && self.island.tab == Tab::Clip {
+            self.island.expanded = false;
+        } else {
+            self.away = false;
+            self.show(true);
+            self.activate();
+            self.island.open(Tab::Clip);
+            self.island.clip_paste = self.last_front != 0;
+        }
+        self.dirty = true;
+    }
+
+    fn turn_volume(&mut self, x: f32) {
+        let Some((h, _)) = self.hits.iter().find(|(_, a)| *a == Action::VolumeBar) else { return };
+        let to = ((x - h.x) / h.w).clamp(0.0, 1.0);
+        self.audio.set_volume(to);
+        self.island.volume = Some(((to * 100.0).round() as u8, false));
+        self.dirty = true;
+    }
+
     fn monitor(&self) -> (RECT, RECT) {
         (self.mon, self.work)
     }
@@ -565,7 +835,9 @@ impl App {
         }
         self.mon = m;
         self.work = w;
-        self.scale = surface::dpi_for_rect(&m);
+        let scale = self.island_scale();
+        self.dirty |= scale != self.scale;
+        self.scale = scale;
     }
 
     fn find_monitor(&self) -> (RECT, RECT) {
@@ -627,6 +899,7 @@ impl App {
     fn frame(&mut self) {
         let now = clock();
         self.island.tick(now);
+        self.chime();
         if !self.visible {
             return;
         }
@@ -658,6 +931,13 @@ impl App {
         self.surface.present(self.hwnd, x, y);
         if let Some(st) = &mut self.selftest {
             st.frame((t1 - t0) * 1000.0, (clock() - t1) * 1000.0, t0);
+        }
+    }
+
+    /// The timer's sound, the one Windows uses for messages.
+    fn chime(&mut self) {
+        if std::mem::take(&mut self.island.chime) {
+            unsafe { windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK) };
         }
     }
 
@@ -837,6 +1117,7 @@ impl App {
                 m.paused_at = now - PAUSED_FOR;
             }
             m.available = s.available;
+            m.players = s.players;
             m.title = s.title;
             m.artist = s.artist;
             m.album = s.album;
@@ -876,6 +1157,7 @@ impl App {
         let m = &mut self.island.media;
         m.art = px.and_then(|(w, h, px)| Picture::from_rgba(w, h, &px));
         m.accent = m.art.as_ref().map(|p| p.accent());
+        m.wash = m.art.as_ref().map(|p| p.sides());
     }
 
     fn load_lyrics(&mut self) {
@@ -1007,6 +1289,12 @@ impl App {
                         self.island.update = Some((v.clone(), url.clone()));
                     }
                 }
+                Job::Clip(Some((what, (w, h, px))), from) => {
+                    self.keep_clip(what, from, Picture::from_rgba(w, h, &px));
+                    self.trim = true;
+                }
+                Job::Clip(None, _) => {}
+                Job::NotPasted => self.island.answer(ToastKind::Info, l(en, "Copied: press Ctrl+V to paste", "Disalin: tekan Ctrl+V untuk menempel"), ""),
                 Job::Phone => self.island.transfer.phones = 1,
                 Job::Received(file, what) => {
                     self.island.transfer.phones = 1;
@@ -1053,7 +1341,7 @@ impl App {
             let cmd = &msg.cmd;
             if let crate::agent::Command::DropFile { path, message, open } = cmd {
                 let p = PathBuf::from(path);
-                if let Some(item) = self.shelf.lock().unwrap().add_file(&p, false) {
+                if let Some(item) = self.shelf.lock().unwrap_or_else(|e| e.into_inner()).add_file(&p, false) {
                     let body = message.clone().unwrap_or_else(|| item.name.clone());
                     self.island.push_toast(ToastKind::File, l(en, "Ready for your phone", "Siap untuk HP-mu"), &body);
                 }
@@ -1061,8 +1349,7 @@ impl App {
                     if self.server.is_none() {
                         self.set_transfer(true);
                     }
-                    self.island.tab = Tab::Transfer;
-                    self.island.expanded = true;
+                    self.island.open(Tab::Transfer);
                 }
                 self.sync_shelf();
             } else if let crate::agent::Command::Todo { title, daily, at } = cmd {
@@ -1075,7 +1362,7 @@ impl App {
                     self.day_changed();
                 }
             } else if let crate::agent::Command::Note { text, .. } = cmd {
-                self.shelf.lock().unwrap().add_note(text, false);
+                self.shelf.lock().unwrap_or_else(|e| e.into_inner()).add_note(text, false);
                 self.sync_shelf();
                 self.island.apply_agent(msg);
             } else {
@@ -1181,7 +1468,7 @@ impl App {
     }
 
     fn sync_shelf(&mut self) {
-        let items = self.shelf.lock().unwrap().items.clone();
+        let items = self.shelf.lock().unwrap_or_else(|e| e.into_inner()).items.clone();
         self.island.transfer.items = items
             .into_iter()
             .map(|i| ShelfItem { id: i.id, name: i.name, size: i.size, from_phone: i.from_phone, note: i.note.is_some(), at: i.at })
@@ -1240,6 +1527,12 @@ impl App {
                 Effect::MediaNext => self.media.send(media::Cmd::Next),
                 Effect::MediaPrev => self.media.send(media::Cmd::Prev),
                 Effect::MediaSeek(p) => self.media.send(media::Cmd::Seek(p)),
+                Effect::MediaPlayer => self.media.send(media::Cmd::Player),
+                Effect::ClipUse(id) => self.use_clip(id),
+                Effect::ClipSave => clipboard::save(&self.dir, &self.island.clips),
+                Effect::ClipForget(files) => forget_files(&files),
+                Effect::ClipWatch => self.watch_clipboard(),
+                Effect::AppBanners => self.watch_banners(),
                 Effect::SaveSettings => {
                     self.save();
                     self.apply_hotkeys();
@@ -1270,7 +1563,7 @@ impl App {
                 }
                 Effect::Transfer(on) => self.set_transfer(on),
                 Effect::OpenShelfItem(id) => {
-                    let item = self.shelf.lock().unwrap().items.iter().find(|i| i.id == id).cloned();
+                    let item = self.shelf.lock().unwrap_or_else(|e| e.into_inner()).items.iter().find(|i| i.id == id).cloned();
                     if let Some(it) = item {
                         match (&it.path, &it.note) {
                             (Some(p), _) => util::reveal(p),
@@ -1289,7 +1582,7 @@ impl App {
                 }
                 Effect::Reveal(p) => util::reveal(&p),
                 Effect::RemoveShelfItem(id) => {
-                    self.shelf.lock().unwrap().remove(&id);
+                    self.shelf.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                     self.sync_shelf();
                 }
                 Effect::CopyText(t) => {
@@ -1429,6 +1722,8 @@ impl App {
             .collect();
         let d = &mut self.island.day;
         d.city = c.name.to_string();
+        d.date = (ct.wYear as i32, ct.wMonth as u32, ct.wDay as u32);
+        d.week_start = util::week_start();
         d.sun = crate::day::sun_times(c, ct.wYear as i32, ct.wMonth as u32, ct.wDay as u32, off);
         d.now_min = ct.wHour as i32 * 60 + ct.wMinute as i32;
         d.clocks = clocks;
@@ -1486,12 +1781,15 @@ impl App {
             return;
         }
         self.weather_at = clock();
-        let url = crate::day::weather_url(crate::day::city(&self.island.cfg.city));
+        let city = crate::day::city(&self.island.cfg.city);
+        let url = crate::day::weather_url(city);
+        let air = self.island.cfg.air_quality.then(|| crate::day::air_url(city));
         self.spawn(move || {
-            let w = crate::net::get(&url, &[("User-Agent", "Wisp")])
-                .ok()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .and_then(|v| crate::day::parse_weather(&v));
+            let get = |url: &str| crate::net::get(url, &[("User-Agent", "Wisp")]).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+            let mut w = get(&url).and_then(|v| crate::day::parse_weather(&v));
+            if let (Some(w), Some(air)) = (&mut w, air) {
+                w.air = get(&air).and_then(|v| crate::day::parse_air(&v));
+            }
             Job::Weather(w)
         });
     }
@@ -1612,6 +1910,7 @@ impl App {
         m.read_at = now;
         m.art = Picture::from_rgba(n, n, &px);
         m.accent = m.art.as_ref().map(|p| p.accent());
+        m.wash = m.art.as_ref().map(|p| p.sides());
         let lrc = "[00:58.00]Lanterns over quiet water\n[01:02.00]We keep the window open late\n[01:09.00]Morning finds us half awake\n[01:15.00]Soft static on the radio";
         self.island.lyrics.lines = crate::lyrics::parse_lrc(lrc);
         self.island.lyrics.loading = false;
@@ -1648,8 +1947,14 @@ impl App {
 
     fn mouse_down(&mut self, x: f32, y: f32) {
         self.down = self.hit_at(Some((x, y))).map(|i| self.hits[i].1.clone());
+        self.down_at = Some((x, y));
         self.island.pressed = true;
         self.island.focus_at = None;
+        if self.down == Some(Action::VolumeBar) {
+            self.turning = true;
+            self.turn_volume(x);
+            unsafe { SetCapture(self.hwnd) };
+        }
         if self.down == Some(Action::Scrub) {
             self.island.scrub = self.scrub_at(x);
             unsafe { SetCapture(self.hwnd) };
@@ -1660,6 +1965,10 @@ impl App {
     fn mouse_up(&mut self, x: f32, y: f32) -> Option<Deferred> {
         self.dirty = true;
         self.island.pressed = false;
+        self.down_at = None;
+        if std::mem::take(&mut self.turning) {
+            unsafe { ReleaseCapture() };
+        }
         let down = self.down.take()?;
         if let Some(f) = self.island.scrub.take() {
             unsafe { ReleaseCapture() };
@@ -1670,6 +1979,94 @@ impl App {
         (up == down).then(|| self.press(up)).flatten()
     }
 
+    /// A row pulled away from where it was pressed: what is dragged out.
+    fn drag_from(&mut self, x: f32, y: f32) -> Option<Deferred> {
+        let (dx, dy) = self.down_at?;
+        if (x - dx).hypot(y - dy) < 6.0 {
+            return None;
+        }
+        let what = match self.down.as_ref()? {
+            Action::TransferOpenFile(id) => {
+                let shelf = self.shelf.lock().unwrap_or_else(|e| e.into_inner());
+                let it = shelf.items.iter().find(|i| i.id == *id)?;
+                match (&it.path, &it.note) {
+                    (Some(p), _) => dragdrop::Dropped::Files(vec![p.clone()]),
+                    (None, Some(n)) => dragdrop::Dropped::Text(n.clone()),
+                    _ => return None,
+                }
+            }
+            Action::ClipUse(id) => match &self.island.clips.get(*id)?.what {
+                crate::clip::What::Text(t) => dragdrop::Dropped::Text(t.clone()),
+                crate::clip::What::Files(f) => dragdrop::Dropped::Files(f.clone()),
+                crate::clip::What::Picture { file, .. } => dragdrop::Dropped::Files(vec![file.clone()]),
+            },
+            _ => return None,
+        };
+        self.down = None;
+        self.down_at = None;
+        self.island.pressed = false;
+        self.dirty = true;
+        Some(Deferred::DragOut(what))
+    }
+
+    /// Letters typed while the island is open: a search in the clipboard
+    /// history, or the minutes of the timer.
+    fn typed(&mut self, c: u32) {
+        if !self.island.expanded || self.island.focus_at.is_some() {
+            return;
+        }
+        let Some(ch) = char::from_u32(c) else { return };
+        match self.island.tab {
+            Tab::Clip => {
+                match ch {
+                    '\u{8}' => {
+                        self.island.clip_query.pop();
+                    }
+                    c if !c.is_control() && self.island.clip_query.chars().count() < 60 => self.island.clip_query.push(c),
+                    _ => return,
+                }
+                self.island.clip_at = 0;
+                self.island.scroll = 0;
+            }
+            Tab::Focus => match ch.to_digit(10) {
+                Some(d) => {
+                    self.island.type_minutes(d);
+                    self.save();
+                }
+                None => return,
+            },
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
+    fn wheel(&mut self, up: bool) {
+        self.dirty = true;
+        if !self.island.expanded {
+            if self.island.cfg.wheel_volume {
+                if let Some(v) = self.audio.volume() {
+                    let to = (v.0 as i32 + if up { 2 } else { -2 }).clamp(0, 100);
+                    self.audio.set_volume(to as f32 / 100.0);
+                }
+            }
+            return;
+        }
+        // Over the rail the wheel walks through the sections.
+        if self.island.hover.is_some_and(|(x, _)| x < self.body.x + crate::island::panels::RAIL) {
+            let tabs = crate::island::panels::TABS;
+            let i = tabs.iter().position(|(t, _)| *t == self.island.tab).unwrap_or(0);
+            let to = if up { i.saturating_sub(1) } else { (i + 1).min(tabs.len() - 1) };
+            if to != i {
+                self.press(Action::Tab(tabs[to].0));
+            }
+            return;
+        }
+        self.island.wheel(up);
+        if self.island.tab == Tab::Focus {
+            self.save();
+        }
+    }
+
     /// Keys while the island is open.
     fn key(&mut self, k: u16) -> Option<Deferred> {
         if !self.island.expanded {
@@ -1677,8 +2074,19 @@ impl App {
         }
         self.dirty = true;
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+        let clip = self.island.tab == Tab::Clip && self.island.focus_at.is_none();
+        let chosen = || self.island.clips.found(&self.island.clip_query).get(self.island.clip_at).map(|c| c.id);
         let act = match k {
+            VK_ESCAPE if clip && !self.island.clip_query.is_empty() => Action::ClipFind,
             VK_ESCAPE => Action::Collapse,
+            VK_UP | VK_DOWN if clip => {
+                self.island.clip_move(k == VK_DOWN);
+                return None;
+            }
+            VK_RETURN if clip => Action::ClipUse(chosen()?),
+            VK_DELETE if clip => Action::ClipDelete(chosen()?),
+            VK_LEFT | VK_RIGHT if self.island.tab == Tab::Today && self.island.day_page == 1 => Action::MonthStep(if k == VK_RIGHT { 1 } else { -1 }),
+            VK_LEFT | VK_RIGHT if self.island.tab == Tab::Focus => Action::FocusStep(if k == VK_RIGHT { 5 } else { -5 }),
             VK_TAB => {
                 self.island.focus_at = next_focus(self.island.focus_at, self.hits.len(), shift);
                 return None;
@@ -1703,10 +2111,11 @@ impl App {
     }
 
     fn press(&mut self, action: Action) -> Option<Deferred> {
-        if action == Action::Expand {
+        let closed = !self.island.expanded;
+        let fx = self.island.handle(action);
+        if closed && self.island.expanded {
             self.activate();
         }
-        let fx = self.island.handle(action);
         // Numbers must be there when the page opens, not a moment later.
         if self.island.expanded && self.island.tab == Tab::Controls && clock() - self.last_stats > 1.5 {
             self.read_stats();
@@ -1736,6 +2145,7 @@ impl App {
         if !self.visible {
             // Nothing draws a hidden island, but its banners and timers go on.
             self.island.tick(clock());
+            self.chime();
         }
         let mut dirty = self.minute_tick();
         self.update_monitor();
@@ -1777,6 +2187,16 @@ impl App {
         s.own_mb = system::own_mb();
         s.battery = system::battery();
         s.uptime_h = system::uptime_h();
+        s.disk = system::disk();
+        let (down, up) = system::traffic();
+        let now = self.last_stats;
+        if let Some((d, u, at)) = self.net.replace((down, up, now)) {
+            let t = (now - at).max(0.5) as f32;
+            // After a while without a look the average says little.
+            let live = t < 10.0;
+            s.net_down = if live { down.saturating_sub(d) as f32 / t } else { 0.0 };
+            s.net_up = if live { up.saturating_sub(u) as f32 / t } else { 0.0 };
+        }
     }
 
     fn win_action(&mut self, a: WinAction) -> Option<Deferred> {
@@ -1807,16 +2227,17 @@ impl App {
                 self.save();
                 self.paint_frame();
             }
-            WinAction::Break(m) => {
-                self.island.cfg.break_minutes = m;
+            WinAction::Ink(k) => {
+                self.island.cfg.ink = k.into();
                 self.save();
+            }
+            WinAction::Size(n) => {
+                self.island.cfg.size = n;
+                self.save();
+                d = self.run(vec![Effect::Reposition]);
             }
             WinAction::Toggle(s) => {
                 let fx = self.island.handle(Action::Toggle(s));
-                d = self.run(fx);
-            }
-            WinAction::Focus(m) => {
-                let fx = self.island.handle(Action::FocusMinutes(m));
                 d = self.run(fx);
             }
             WinAction::Alert(p) => {
@@ -2015,6 +2436,12 @@ impl App {
     }
 }
 
+fn forget_files(files: &[PathBuf]) {
+    for f in files {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
 /// The next control for the Tab key, going round.
 fn next_focus(at: Option<usize>, n: usize, back: bool) -> Option<usize> {
     if n == 0 {
@@ -2192,10 +2619,14 @@ fn run_deferred(d: Deferred) {
                 with_app(|a| a.change_agent(k, true));
             }
         }
+        Deferred::DragOut(what) => {
+            let h = with_app(|a| a.hwnd as usize).unwrap_or(0);
+            dragdrop::drag_out(h, what);
+        }
         Deferred::PickShelfFile => {
-            if let Some(p) = shell::open_file(hwnd, l(en, "Choose a file for your phone", "Pilih file untuk HP"), &[("All files", "*.*")]) {
+            if let Some(p) = shell::open_file(hwnd, l(en, "Choose a file for the shelf", "Pilih file untuk rak"), &[("All files", "*.*")]) {
                 with_app(|a| {
-                    a.shelf.lock().unwrap().add_file(&p, false);
+                    a.shelf.lock().unwrap_or_else(|e| e.into_inner()).add_file(&p, false);
                     a.sync_shelf();
                 });
             }
@@ -2216,6 +2647,8 @@ fn run_deferred(d: Deferred) {
                         a.island.cfg = s;
                         a.save();
                         a.apply_hotkeys();
+                        a.watch_clipboard();
+                        a.watch_banners();
                         a.update_monitor();
                         a.update_clock();
                         a.refresh_day();
@@ -2295,6 +2728,11 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 a.island.scrub = a.scrub_at(x as f32 / a.scale);
                 a.dirty = true;
             }
+            if a.turning {
+                a.turn_volume(x as f32 / a.scale);
+            } else if w & 1 != 0 {
+                deferred = a.drag_from(x as f32 / a.scale, y as f32 / a.scale);
+            }
             let hot = a.hit_at(a.island.hover);
             a.dirty |= hot != a.hot;
             a.hot = hot;
@@ -2313,12 +2751,16 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             deferred = a.mouse_up(x as f32 / a.scale, y as f32 / a.scale);
         }),
         WM_KEYDOWN => with_app(|a| deferred = a.key(w as u16)),
-        WM_MOUSEWHEEL => with_app(|a| {
-            if a.island.expanded {
-                a.island.wheel(((w >> 16) & 0xFFFF) as i16 > 0);
-                a.dirty = true;
-            }
+        WM_CHAR => with_app(|a| a.typed(w as u32)),
+        WM_MOUSEWHEEL => with_app(|a| a.wheel(((w >> 16) & 0xFFFF) as i16 > 0)),
+        WM_CLIPBOARDUPDATE => with_app(|a| {
+            a.clip_tries = 6;
+            unsafe { SetTimer(hwnd, TIMER_CLIP, 50, None) };
         }),
+        WM_TIMER if w == TIMER_CLIP => {
+            unsafe { KillTimer(hwnd, TIMER_CLIP) };
+            with_app(|a| a.read_clipboard())
+        }
         WM_SETCURSOR => {
             let hot = with_app(|a| a.hot.is_some()).unwrap_or(false);
             set_cursor(if hot { IDC_HAND } else { IDC_ARROW });
@@ -2352,6 +2794,8 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 a.island.expanded = false;
                 a.island.focus_at = None;
                 a.island.scrub = None;
+                a.turning = false;
+                a.down = None;
                 a.dirty = true;
             }
         }),
@@ -2384,6 +2828,9 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 a.voice_press(false);
             } else if w as i32 == HOTKEY_CANCEL {
                 a.voice.cancel();
+            } else if w as i32 == HOTKEY_CLIP {
+                voice::mask_alt();
+                a.open_clips();
             } else if w as i32 == HOTKEY_TOGGLE {
                 a.toggle_island();
             }
@@ -2394,6 +2841,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
         }),
         APP_VOLUME => with_app(|a| {
             if let Some(v) = a.audio.take_volume() {
+                a.island.volume = Some((v.pct, v.muted));
                 a.island.show_hud(Hud::Volume { pct: v.pct, muted: v.muted });
                 if a.island.cfg.hide_windows_osd && a.island.cfg.hud {
                     hide_native_osd();
@@ -2404,6 +2852,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
         APP_DEVICES => with_app(|a| {
             if w == 1 {
                 a.audio.bind_default();
+                a.island.volume = a.audio.volume();
                 if let Some((name, kind)) = a.audio.default_output() {
                     a.island.show_hud(Hud::Device { name, kind, battery: None });
                 }
@@ -2455,6 +2904,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             a.island.privacy = a.privacy.lock().map(|p| *p).unwrap_or_default();
             a.dirty = true;
         }),
+        APP_BANNERS => with_app(|a| a.on_banners()),
         APP_VOICE => with_app(|a| a.on_voice()),
         APP_AGENTS => with_app(|a| {
             a.on_agents();
@@ -2503,7 +2953,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             let inside = with_app(|a| {
                 let (x, y) = ((sx - a.frame_pos.0) as f32 / a.scale, (sy - a.frame_pos.1) as f32 / a.scale);
                 let b = a.body;
-                x >= b.x - 2.0 && x <= b.x + b.w + 2.0 && y >= b.y - 2.0 && y <= b.y + b.h + 2.0
+                x >= b.x - 2.0 && x <= b.x + b.w + 2.0 && y >= b.y - 2.0 && y <= b.y + b.h + 2.0 || a.hit_at(Some((x, y))).is_some()
             })
             .unwrap_or(true);
             return if inside { HTCLIENT as LRESULT } else { HTTRANSPARENT as LRESULT };

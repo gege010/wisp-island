@@ -8,14 +8,15 @@ use crate::island::widgets::{Style, Ui};
 use crate::text::{Align, Weight};
 use crate::theme::*;
 
-const RAIL: f32 = 58.0;
+pub const RAIL: f32 = 58.0;
 
 /// The sections in rail order.
-pub const TABS: [(Tab, Icon); 8] = [
+pub const TABS: [(Tab, Icon); 9] = [
     (Tab::Music, Icon::Music),
     (Tab::Today, Icon::Calendar),
     (Tab::Inbox, Icon::Bell),
-    (Tab::Transfer, Icon::Transfer),
+    (Tab::Clip, Icon::Clip),
+    (Tab::Transfer, Icon::Tray),
     (Tab::Focus, Icon::Timer),
     (Tab::Agent, Icon::Pulse),
     (Tab::Controls, Icon::Sliders),
@@ -26,8 +27,9 @@ pub fn draw(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
     // Rail
     ui.c.rect(x + RAIL - 0.5, y + 18.0, 1.0, h - 36.0, 0.5, with_alpha(HAIRLINE, alpha));
 
-    let step = ((h - 32.0) / 8.0).min(46.0);
-    let top = y + 16.0 + ((h - 32.0) - step * 8.0) / 2.0;
+    let n = TABS.len() as f32;
+    let step = ((h - 28.0) / n).min(41.0);
+    let top = y + 14.0 + ((h - 28.0) - step * n) / 2.0;
     for (i, (tab, icon)) in TABS.iter().enumerate() {
         let iy = top + step * i as f32;
         let on = m.tab == *tab;
@@ -52,6 +54,7 @@ pub fn draw(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
     match m.tab {
         Tab::Music => music(ui, m, cx, y, cw, h, alpha),
         Tab::Today => today(ui, m, cx, y, cw, h, alpha),
+        Tab::Clip => clip(ui, m, cx, y, cw, h, alpha),
         Tab::Inbox => inbox(ui, m, cx, y, cw, h, alpha),
         Tab::Transfer => transfer(ui, m, cx, y, cw, h, alpha),
         Tab::Focus => focus(ui, m, cx, y, cw, h, alpha),
@@ -60,9 +63,9 @@ pub fn draw(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
         Tab::Settings => settings(ui, m, cx, y, cw, h, alpha),
     }
     // What a button just did ("Link copied"), while the panel is open.
-    if let Some(t) = m.toast.as_ref().filter(|t| t.until > m.now) {
+    if let Some(t) = m.toast.as_ref().filter(|t| t.until > m.now && w > 340.0) {
         let (tw, bw) = (ui.c.measure(&t.title, 12.0, Weight::Bold), ui.c.measure(&t.body, 12.0, Weight::Medium));
-        let full = (tw + bw + if t.body.is_empty() { 28.0 } else { 38.0 }).clamp(180.0, w - 130.0);
+        let full = (tw + bw + if t.body.is_empty() { 28.0 } else { 38.0 }).max(180.0).min(w - 130.0);
         let (px, py) = (x + RAIL + 12.0, y + 18.0);
         ui.c.rect(px, py, full, 30.0, 12.0, with_alpha((62, 66, 75, 255), alpha));
         ui.c.text(&t.title, px + 14.0, py + 15.0, full - 28.0, 12.0, Weight::Bold, with_alpha(TEXT, alpha), Align::Left);
@@ -80,7 +83,8 @@ fn hint(a: &Action, m: &Island) -> Option<&'static str> {
         Action::Tab(Tab::Music) => l(en, "Music", "Musik"),
         Action::Tab(Tab::Today) => l(en, "Today", "Hari ini"),
         Action::Tab(Tab::Inbox) => l(en, "Inbox", "Kotak masuk"),
-        Action::Tab(Tab::Transfer) => l(en, "Phone transfer", "Transfer HP"),
+        Action::Tab(Tab::Transfer) => l(en, "Shelf and phone", "Rak dan HP"),
+        Action::Tab(Tab::Clip) => l(en, "Clipboard (Alt+Shift+V)", "Clipboard (Alt+Shift+V)"),
         Action::Tab(Tab::Focus) => l(en, "Focus timer", "Timer fokus"),
         Action::Tab(Tab::Agent) => "Agent Pulse",
         Action::Tab(Tab::Controls) => l(en, "System", "Sistem"),
@@ -109,6 +113,15 @@ fn hint(a: &Action, m: &Island) -> Option<&'static str> {
         Action::Screenshot => l(en, "Save and copy a picture of the screen", "Simpan dan salin gambar layar"),
         Action::TransferHotspot if m.transfer.hotspot.is_some() => l(en, "Turn the hotspot off", "Matikan hotspot"),
         Action::TransferHotspot => l(en, "No Wi-Fi? This PC makes its own", "Tidak ada Wi-Fi? PC ini membuatnya sendiri"),
+        Action::PlayerNext => l(en, "Show another player", "Tampilkan pemutar lain"),
+        Action::FocusSkip if m.focus.phase == Phase::Work => l(en, "Go to the break", "Langsung istirahat"),
+        Action::FocusSkip => l(en, "Skip the break", "Lewati istirahat"),
+        Action::FocusReset => l(en, "Start over", "Ulang dari awal"),
+        Action::ClipPin(id) if m.clips.get(*id).is_some_and(|c| c.pinned) => l(en, "Unpin", "Lepas sematan"),
+        Action::ClipPin(_) => l(en, "Pin: stays after a restart", "Sematkan: tetap ada setelah restart"),
+        Action::ClipDelete(_) => l(en, "Delete", "Hapus"),
+        Action::ClipClear => l(en, "Clear; pinned things stay", "Bersihkan; yang disematkan tetap ada"),
+        Action::MonthStep(0) => l(en, "Back to today", "Kembali ke hari ini"),
         Action::Ping => l(en, "Test the connection", "Tes koneksi"),
         _ => return None,
     })
@@ -126,12 +139,16 @@ fn tooltip(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32) {
     }
     let (h, Some(text)) = (*h, hint(a, m)) else { return };
     let tw = ui.c.measure(text, 11.5, Weight::Semibold) + 20.0;
+    // While the island still opens or closes it can be narrower than a hint.
+    if tw + 22.0 > w {
+        return;
+    }
     let (tx, ty) = if rail && matches!(a, Action::Tab(_)) {
         (h.x + h.w + 4.0, h.y + h.h / 2.0 - 13.0)
     } else {
         // Above the symbol, or below it near the top edge.
         let above = h.y - 31.0;
-        ((h.x + h.w / 2.0 - tw / 2.0).clamp(x + 8.0, x + w - tw - 14.0), if above > y + 4.0 { above } else { h.y + h.h + 5.0 })
+        ((h.x + h.w / 2.0 - tw / 2.0).min(x + w - tw - 14.0).max(x + 8.0), if above > y + 4.0 { above } else { h.y + h.h + 5.0 })
     };
     ui.c.rect(tx, ty, tw, 26.0, 9.0, (62, 66, 75, 255));
     ui.c.text(text, tx, ty + 13.0, tw, 11.5, Weight::Semibold, TEXT, Align::Center);
@@ -151,45 +168,57 @@ fn music(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
         ui.c.text(l(en, "Play something in Spotify, YouTube or any player.", "Putar sesuatu di Spotify, YouTube, atau pemutar apa saja."), x, y + 160.0, w, 12.0, Weight::Medium, a(TEXT_2), Align::Center);
         return;
     }
-    let art = 84.0;
-    let ay = y + 22.0;
+    let art = 108.0;
+    let ay = y + 20.0;
     match &m.media.art {
         Some(p) => ui.c.picture(p, x, ay, art, art, 22.0, alpha),
         None => {
             ui.c.rect(x, ay, art, art, 22.0, a(with_alpha(acc, 0.25)));
-            icons::draw(ui.c, Icon::Music, x + art / 2.0, ay + art / 2.0, 30.0, a(acc));
+            icons::draw(ui.c, Icon::Music, x + art / 2.0, ay + art / 2.0, 34.0, a(acc));
         }
     }
-    let tx = x + art + 16.0;
-    let tw = w - art - 56.0;
-    ui.c.text(&m.media.title, tx, ay + 22.0, tw, 17.0, Weight::Bold, a(TEXT), Align::Left);
-    ui.c.text(&m.media.artist, tx, ay + 44.0, tw, 13.0, Weight::Medium, a(TEXT_2), Align::Left);
+    ui.c.stroke_rect(x, ay, art, art, 22.0, 1.0, a((255, 255, 255, 26)));
+    let tx = x + art + 18.0;
+    let tw = w - art - 58.0;
+    ui.c.text_ex(&m.media.title, tx, ay + 24.0, tw, 19.0, Weight::Heavy, -0.015, a(TEXT), Align::Left, None);
+    ui.c.text(&m.media.artist, tx, ay + 48.0, tw, 13.5, Weight::Medium, a(mix(TEXT_2, acc, 0.25)), Align::Left);
     if !m.media.app.is_empty() {
         let app = m.media.app.trim_end_matches(".exe").to_string();
-        ui.chip(tx, ay + 60.0, &app, mix(acc, WHITE, 0.3));
+        let col = mix(acc, WHITE, 0.45);
+        let cw = ui.chip(tx, ay + 76.0, &app, col);
+        if m.media.players > 1 {
+            let bx = tx + cw + 6.0;
+            let hov = ui.hovered(bx, ay + 72.0, 42.0, 26.0);
+            ui.c.rect(bx, ay + 76.0, 42.0, 18.0, 9.0, a(if hov { SURFACE_HI } else { SURFACE }));
+            ui.c.text(&format!("1/{}", m.media.players), bx + 7.0, ay + 85.0, 20.0, 10.5, Weight::Semibold, a(TEXT_2), Align::Left);
+            icons::draw(ui.c, Icon::Right, bx + 32.0, ay + 85.0, 9.0, a(TEXT_2));
+            ui.hit(bx, ay + 72.0, 42.0, 26.0, Action::PlayerNext);
+        }
     }
-    wisp_dots(ui.c, tx + tw - 10.0, ay + 70.0, m.eq_phase, m.media.playing, a(acc), 1.0);
+    wisp_dots(ui.c, tx + tw + 20.0, ay + 85.0, m.eq_phase, m.media.playing, a(acc), 1.0);
 
     // Lyrics: previous, current and next line.
-    let ly = y + 132.0;
+    let ly = y + 158.0;
     let cur = m.current_lyric();
     if m.cfg.lyrics && !m.lyrics.lines.is_empty() {
         let lines = &m.lyrics.lines;
         let idx = cur.unwrap_or(0);
         let t = m.lyric_anim.value.clamp(0.0, 1.0);
-        let main = cur.map(|i| lines[i].text.clone()).unwrap_or_else(|| "…".into());
+        let main = cur.and_then(|i| lines.get(i)).map(|l| l.text.clone()).unwrap_or_else(|| "…".into());
         let main = if crate::lyrics::is_instrumental(&main) { "♪".into() } else { main };
         let tr = if m.cfg.translate { cur.and_then(|i| m.lyrics.translated.get(i)).filter(|s| !s.is_empty()) } else { None };
-        ui.c.text(&main, x, ly + (1.0 - t) * 6.0, w - 8.0, 16.0, Weight::Bold, a(with_alpha(TEXT, 0.4 + 0.6 * t)), Align::Left);
+        ui.c.text(&main, x, ly + (1.0 - t) * 6.0, w - 8.0, 18.0, Weight::Bold, a(with_alpha(TEXT, 0.4 + 0.6 * t)), Align::Left);
         let next_y = if let Some(tr) = tr {
             ui.c.text(tr, x, ly + 21.0, w - 8.0, 12.0, Weight::Medium, a(mix(acc, WHITE, 0.45)), Align::Left);
-            ly + 40.0
+            ly + 46.0
         } else {
-            ly + 24.0
+            ly + 28.0
         };
-        let next = if cur.is_some() { lines.get(idx + 1) } else { lines.first() };
-        if let Some(n) = next {
-            ui.c.text(&n.text, x, next_y, w - 8.0, 13.0, Weight::Medium, a(TEXT_3), Align::Left);
+        // What comes next fades out line by line.
+        let next = if cur.is_some() { idx + 1 } else { 0 };
+        let room = ((y + h - 96.0 - next_y) / 22.0).max(0.0) as usize + 1;
+        for (i, n) in lines.iter().skip(next).take(room.min(3)).enumerate() {
+            ui.c.text(&n.text, x, next_y + 22.0 * i as f32 + (1.0 - t) * 8.0, w - 8.0, 13.5, Weight::Medium, a(with_alpha(WHITE, 0.50 - 0.15 * i as f32)), Align::Left);
         }
     } else {
         let msg = if !m.cfg.lyrics {
@@ -222,10 +251,10 @@ fn music(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     }
     // Transport and lyric tools
     let by = y + h - 50.0;
-    let mid = x + w / 2.0 - 60.0;
-    ui.icon_button(mid, by - 4.0, 34.0, Icon::Prev, Style::Ghost, Action::Prev);
-    ui.icon_button(mid + 42.0, by - 8.0, 42.0, if m.media.playing { Icon::Pause } else { Icon::Play }, Style::Primary, Action::PlayPause);
-    ui.icon_button(mid + 92.0, by - 4.0, 34.0, Icon::Next, Style::Ghost, Action::Next);
+    let mid = x + w / 2.0;
+    ui.icon_button(mid - 70.0, by - 5.0, 38.0, Icon::Prev, Style::Ghost, Action::Prev);
+    ui.icon_button(mid - 23.0, by - 9.0, 46.0, if m.media.playing { Icon::Pause } else { Icon::Play }, Style::Primary, Action::PlayPause);
+    ui.icon_button(mid + 32.0, by - 5.0, 38.0, Icon::Next, Style::Ghost, Action::Next);
     if m.cfg.lyrics && !m.lyrics.lines.is_empty() {
         ui.icon_button(x, by - 3.0, 30.0, Icon::Minus, Style::Ghost, Action::OffsetLyrics(-0.3));
         let off = if m.lyrics.offset == 0.0 { "0.0s".to_string() } else { format!("{:+.1}s", m.lyrics.offset) };
@@ -304,7 +333,13 @@ fn inbox(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
             }
             ui.hit(x - 8.0, ry, w + 10.0, 48.0, act);
         }
-        super::render::badge(ui, n.kind, x, ry + 6.0, 36.0, alpha);
+        match &n.icon {
+            Some(p) => {
+                ui.c.rect(x, ry + 6.0, 36.0, 36.0, 12.0, a(SURFACE));
+                ui.c.picture(p, x + 6.0, ry + 12.0, 24.0, 24.0, 5.0, alpha);
+            }
+            None => super::render::badge(ui, n.kind, x, ry + 6.0, 36.0, alpha),
+        }
         ui.c.text(&n.title, x + 48.0, ry + 16.0, w - 104.0, 13.0, Weight::Semibold, a(TEXT), Align::Left);
         ui.c.text(&n.body, x + 48.0, ry + 33.0, w - 60.0, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
         // A message longer than its line is shown whole under the mouse.
@@ -327,13 +362,25 @@ fn transfer(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
     let en = m.en();
     let a = |c: Color| with_alpha(c, alpha);
     let t = &m.transfer;
-    title(ui, l(en, "Phone transfer", "Transfer HP"), x, y, alpha);
+    title(ui, l(en, "Shelf", "Rak"), x, y, alpha);
+    ui.button(x + w - 146.0, y + 17.0, 94.0, 30.0, l(en, "Add file", "Tambah file"), Style::Quiet, Action::TransferAddFile);
     if !t.running {
-        icons::draw(ui.c, Icon::Phone, x + 42.0, y + 118.0, 44.0, a(MINT));
-        ui.c.text(l(en, "Send files and notes both ways", "Kirim file dan catatan dua arah"), x + 96.0, y + 98.0, w - 96.0, 15.0, Weight::Bold, a(TEXT), Align::Left);
-        wrap(ui.c, l(en, "Your phone opens a private page over your Wi-Fi. No app, no cloud, up to 4 GB per file.", "HP-mu membuka halaman privat lewat Wi-Fi. Tanpa aplikasi, tanpa cloud, sampai 4 GB per file."), x + 96.0, y + 124.0, w - 96.0, 12.0, 17.0, 3, a(TEXT_2));
-        ui.button(x + 96.0, y + 190.0, 150.0, 34.0, l(en, "Turn on", "Aktifkan"), Style::Accent, Action::TransferToggle);
-        ui.c.text(l(en, "Use only on networks you trust.", "Pakai hanya di jaringan yang kamu percaya."), x + 96.0, y + 244.0, w - 96.0, 11.0, Weight::Medium, a(TEXT_3), Align::Left);
+        ui.c.rect(x, y + 60.0, w, 62.0, 18.0, a(SURFACE));
+        ui.c.rect(x + 12.0, y + 73.0, 36.0, 36.0, 12.0, a(with_alpha(MINT, 0.16)));
+        icons::draw(ui.c, Icon::Phone, x + 30.0, y + 91.0, 18.0, a(MINT));
+        ui.c.text(l(en, "Share with your phone", "Bagikan dengan HP"), x + 60.0, y + 82.0, w - 170.0, 13.5, Weight::Bold, a(TEXT), Align::Left);
+        ui.c.text(l(en, "Over your own Wi-Fi: no app, no cloud", "Lewat Wi-Fi sendiri: tanpa aplikasi, tanpa cloud"), x + 60.0, y + 101.0, w - 166.0, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
+        ui.button(x + w - 100.0, y + 75.0, 88.0, 32.0, l(en, "Turn on", "Aktifkan"), Style::Accent, Action::TransferToggle);
+        if t.items.is_empty() {
+            let (bx, by, bh) = (x, y + 134.0, h - 134.0 - 20.0);
+            ui.c.stroke_rect(bx, by, w, bh, 18.0, 1.4, a((255, 255, 255, 26)));
+            icons::draw(ui.c, Icon::Tray, x + w / 2.0, by + bh / 2.0 - 30.0, 30.0, a(TEXT_2));
+            ui.c.text(l(en, "Drag files here", "Seret file ke sini"), x, by + bh / 2.0 + 8.0, w, 15.0, Weight::Bold, a(TEXT), Align::Center);
+            ui.c.text(l(en, "They wait on the shelf until you drag them into another app.", "File menunggu di rak sampai kamu seret ke aplikasi lain."), x, by + bh / 2.0 + 31.0, w, 12.0, Weight::Medium, a(TEXT_2), Align::Center);
+            return;
+        }
+        shelf(ui, m, x, y + 134.0, w, SHELF_ROWS, alpha);
+        ui.c.text(l(en, "Drag a file out to use it in another app.", "Seret file keluar untuk dipakai di aplikasi lain."), x, y + h - 30.0, w, 11.0, Weight::Medium, a(TEXT_3), Align::Left);
         return;
     }
     // QR card
@@ -360,30 +407,136 @@ fn transfer(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
     if let Some((ssid, key)) = &t.hotspot {
         ui.c.text(&format!("Wi-Fi: {ssid} · {key}"), rx, qy + 68.0, rw, 11.0, Weight::Medium, a(AMBER), Align::Left);
     }
-    let bw = (rw - 16.0) / 3.0;
-    ui.button(rx, qy + 88.0, bw, 30.0, l(en, "Copy link", "Salin"), Style::Quiet, Action::TransferCopyLink);
-    ui.button(rx + bw + 8.0, qy + 88.0, bw, 30.0, l(en, "Add file", "Tambah"), Style::Quiet, Action::TransferAddFile);
-    ui.button(rx + (bw + 8.0) * 2.0, qy + 88.0, bw, 30.0, if t.hotspot_busy { l(en, "Starting…", "Memulai…") } else { "Hotspot" }, if t.hotspot.is_some() { Style::Accent } else { Style::Quiet }, Action::TransferHotspot);
-    // Shelf
-    let ly = qy + qs + 16.0;
-    let rows = ((y + h - 50.0 - ly) / 34.0).floor().max(0.0) as usize;
+    let bw = (rw - 8.0) / 2.0;
+    ui.button(rx, qy + 88.0, bw, 30.0, l(en, "Copy link", "Salin tautan"), Style::Quiet, Action::TransferCopyLink);
+    ui.button(rx + bw + 8.0, qy + 88.0, bw, 30.0, if t.hotspot_busy { l(en, "Starting…", "Memulai…") } else { "Hotspot" }, if t.hotspot.is_some() { Style::Accent } else { Style::Quiet }, Action::TransferHotspot);
+    shelf(ui, m, x, qy + qs + 14.0, w, 3, alpha);
+    ui.button(x + w - 110.0, y + h - 44.0, 110.0, 30.0, l(en, "Turn off", "Matikan"), Style::Danger, Action::TransferToggle);
+    ui.c.text(l(en, "Use only on networks you trust.", "Pakai hanya di jaringan yang kamu percaya."), x, y + h - 29.0, w - 120.0, 11.0, Weight::Medium, a(TEXT_3), Align::Left);
+}
+
+/// The files and notes on the shelf.
+fn shelf(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, rows: usize, alpha: f32) {
+    let en = m.en();
+    let a = |c: Color| with_alpha(c, alpha);
+    let t = &m.transfer;
     if t.items.is_empty() {
-        ui.c.text(l(en, "Shelf is empty. Drop a file or send one from the phone.", "Rak kosong. Tambahkan file atau kirim dari HP."), x, ly + 16.0, w, 12.0, Weight::Medium, a(TEXT_3), Align::Left);
+        ui.c.text(l(en, "Shelf is empty. Drag a file here or send one from the phone.", "Rak kosong. Seret file ke sini atau kirim dari HP."), x, y + 18.0, w, 12.0, Weight::Medium, a(TEXT_3), Align::Left);
     }
     let from = m.first_row(t.items.len(), rows);
-    scrollbar(ui, x + w + 7.0, ly + 2.0, rows as f32 * 34.0 - 4.0, t.items.len(), rows, from, alpha);
+    scrollbar(ui, x + w + 7.0, y + 2.0, rows as f32 * 36.0 - 6.0, t.items.len(), rows, from, alpha);
     for (i, it) in t.items.iter().skip(from).take(rows).enumerate() {
-        let ry = ly + i as f32 * 34.0;
-        let icon = if it.note { Icon::Note } else if it.from_phone { Icon::Phone } else { Icon::Folder };
-        icons::draw(ui.c, icon, x + 10.0, ry + 15.0, 13.0, a(TEXT_2));
-        ui.c.text(&it.name, x + 28.0, ry + 15.0, w - 160.0, 12.5, Weight::Semibold, a(TEXT), Align::Left);
-        if !it.note {
-            ui.c.text(&format_size(it.size), x + w - 132.0, ry + 15.0, 64.0, 11.0, Weight::Medium, a(TEXT_3), Align::Right);
+        let ry = y + i as f32 * 36.0;
+        if ui.hovered(x - 6.0, ry, w + 6.0, 34.0) {
+            ui.c.rect(x - 6.0, ry, w + 6.0, 34.0, 11.0, a(SURFACE));
         }
-        ui.icon_button(x + w - 62.0, ry + 2.0, 26.0, if it.note { Icon::Copy } else { Icon::Folder }, Style::Ghost, Action::TransferOpenFile(it.id.clone()));
-        ui.icon_button(x + w - 32.0, ry + 2.0, 26.0, Icon::Trash, Style::Ghost, Action::TransferRemove(it.id.clone()));
+        ui.hit(x - 6.0, ry, w + 6.0, 34.0, Action::TransferOpenFile(it.id.clone()));
+        let (icon, col) = if it.note { (Icon::Note, AMBER) } else if it.from_phone { (Icon::Phone, MINT) } else { (Icon::Folder, BLUE) };
+        icons::draw(ui.c, icon, x + 12.0, ry + 17.0, 14.0, a(col));
+        ui.c.text(&it.name, x + 32.0, ry + 17.0, w - 146.0, 12.5, Weight::Semibold, a(TEXT), Align::Left);
+        if !it.note {
+            ui.c.text(&format_size(it.size), x + w - 110.0, ry + 17.0, 70.0, 11.0, Weight::Medium, a(TEXT_3), Align::Right);
+        }
+        ui.icon_button(x + w - 32.0, ry + 4.0, 26.0, Icon::Trash, Style::Ghost, Action::TransferRemove(it.id.clone()));
     }
-    ui.button(x + w - 110.0, y + h - 44.0, 110.0, 30.0, l(en, "Turn off", "Matikan"), Style::Danger, Action::TransferToggle);
+}
+
+/// Clipboard history: what was copied, ready to use again.
+fn clip(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    use crate::clip::{Sort, What};
+    let en = m.en();
+    let a = |c: Color| with_alpha(c, alpha);
+    title(ui, "Clipboard", x, y, alpha);
+    if !m.cfg.clipboard && m.clips.items.is_empty() {
+        icons::draw(ui.c, Icon::Clip, x + w / 2.0, y + h / 2.0 - 52.0, 30.0, a(TEXT_3));
+        ui.c.text(l(en, "The history is off", "Riwayat dimatikan"), x, y + h / 2.0 - 10.0, w, 15.0, Weight::Bold, a(TEXT), Align::Center);
+        ui.c.text(l(en, "Turned on, Wisp keeps what you copy in memory, only on this PC.", "Kalau dinyalakan, Wisp menyimpan yang kamu salin di memori, hanya di PC ini."), x, y + h / 2.0 + 14.0, w, 12.0, Weight::Medium, a(TEXT_2), Align::Center);
+        ui.button(x + w / 2.0 - 65.0, y + h / 2.0 + 38.0, 130.0, 34.0, l(en, "Turn on", "Nyalakan"), Style::Accent, Action::Toggle(Setting::Clipboard));
+        return;
+    }
+    if m.clips.items.iter().any(|c| !c.pinned) {
+        ui.button(x + w - 146.0, y + 17.0, 94.0, 30.0, l(en, "Clear", "Bersihkan"), Style::Quiet, Action::ClipClear);
+    }
+    // Search: typing goes straight into it.
+    let sy = y + 58.0;
+    ui.c.rect(x, sy, w, 34.0, 13.0, a(SURFACE));
+    icons::draw(ui.c, Icon::Search, x + 18.0, sy + 17.0, 13.0, a(TEXT_2));
+    let typed = !m.clip_query.is_empty();
+    let qw = if typed { ui.c.text(&m.clip_query, x + 34.0, sy + 17.0, w - 80.0, 13.0, Weight::Semibold, a(TEXT), Align::Left) } else { 0.0 };
+    ui.c.rect(x + 35.0 + qw.min(w - 80.0), sy + 9.0, 1.4, 16.0, 0.7, a(MINT));
+    if typed {
+        ui.icon_button(x + w - 30.0, sy + 4.0, 26.0, Icon::Close, Style::Ghost, Action::ClipFind);
+    } else {
+        ui.c.text(l(en, "Type to search", "Ketik untuk mencari"), x + 42.0, sy + 17.0, w - 90.0, 13.0, Weight::Medium, a(TEXT_3), Align::Left);
+    }
+    let found = m.clips.found(&m.clip_query);
+    let top = sy + 42.0;
+    let row = 44.0;
+    if found.is_empty() {
+        let (head, body) = if typed {
+            (l(en, "Nothing matches", "Tidak ada yang cocok"), l(en, "Try another word.", "Coba kata lain."))
+        } else {
+            (l(en, "Copy something", "Salin sesuatu"), l(en, "Texts, links, pictures and files you copy wait here.", "Teks, tautan, gambar, dan file yang kamu salin menunggu di sini."))
+        };
+        icons::draw(ui.c, Icon::Clip, x + w / 2.0, top + 84.0, 28.0, a(TEXT_3));
+        ui.c.text(head, x, top + 122.0, w, 15.0, Weight::Bold, a(TEXT), Align::Center);
+        ui.c.text(body, x, top + 145.0, w, 12.0, Weight::Medium, a(TEXT_2), Align::Center);
+        return;
+    }
+    let from = m.first_row(found.len(), CLIP_ROWS);
+    scrollbar(ui, x + w + 7.0, top + 2.0, row * CLIP_ROWS as f32 - 6.0, found.len(), CLIP_ROWS, from, alpha);
+    for (i, c) in found.iter().enumerate().skip(from).take(CLIP_ROWS) {
+        let ry = top + row * (i - from) as f32;
+        let hov = ui.hovered(x - 6.0, ry, w + 6.0, row - 2.0);
+        if hov || i == m.clip_at {
+            ui.c.rect(x - 6.0, ry, w + 6.0, row - 2.0, 13.0, a(if hov { SURFACE_HI } else { SURFACE }));
+        }
+        ui.hit(x - 6.0, ry, w + 6.0, row - 2.0, Action::ClipUse(c.id));
+        let (tx, ty) = (x + 2.0, ry + 5.0);
+        let sort = c.sort();
+        let (icon, col) = match sort {
+            Sort::Text => (Icon::Note, TEXT_2),
+            Sort::Link => (Icon::Link, BLUE),
+            Sort::Picture => (Icon::Image, LILAC),
+            Sort::Files => (Icon::Folder, AMBER),
+            Sort::Colour(c) => (Icon::Drop, c),
+        };
+        match (&c.thumb, sort) {
+            (Some(p), _) => ui.c.picture(p, tx, ty, 32.0, 32.0, 9.0, alpha),
+            (None, Sort::Colour(col)) => {
+                ui.c.rect(tx, ty, 32.0, 32.0, 10.0, a(col));
+                ui.c.stroke_rect(tx, ty, 32.0, 32.0, 10.0, 1.0, a((255, 255, 255, 40)));
+            }
+            _ => {
+                ui.c.rect(tx, ty, 32.0, 32.0, 10.0, a(with_alpha(col, 0.14)));
+                icons::draw(ui.c, icon, tx + 16.0, ty + 16.0, 14.0, a(col));
+            }
+        }
+        let kind = match (&c.what, sort) {
+            (What::Picture { .. }, _) => l(en, "Picture", "Gambar"),
+            (What::Files(_), _) => "File",
+            (_, Sort::Link) => l(en, "Link", "Tautan"),
+            (_, Sort::Colour(_)) => l(en, "Colour", "Warna"),
+            _ => l(en, "Text", "Teks"),
+        };
+        let line = if matches!(c.what, What::Picture { .. }) { format!("{kind}  {}", c.line) } else { c.line.clone() };
+        let tools = if hov || c.pinned { 72.0 } else { 10.0 };
+        ui.c.text(&line, tx + 42.0, ry + 14.5, w - 50.0 - tools, 13.0, Weight::Semibold, a(TEXT), Align::Left);
+        let when = match crate::pulse::now().saturating_sub(c.at) {
+            0..=59 => l(en, "just now", "baru saja").to_string(),
+            _ => ago(c.at, en),
+        };
+        let from = if c.from.is_empty() { format!("{kind} · {when}") } else { format!("{kind} · {} · {when}", c.from) };
+        ui.c.text(&from, tx + 42.0, ry + 30.5, w - 50.0 - tools, 11.0, Weight::Medium, a(TEXT_3), Align::Left);
+        if hov || c.pinned {
+            ui.icon_button(x + w - 62.0, ry + 7.0, 28.0, Icon::Pin, if c.pinned { Style::Accent } else { Style::Ghost }, Action::ClipPin(c.id));
+        }
+        if hov {
+            ui.icon_button(x + w - 32.0, ry + 7.0, 28.0, Icon::Trash, Style::Ghost, Action::ClipDelete(c.id));
+        }
+    }
+    let foot = if m.clip_paste { l(en, "Enter or click pastes into your app", "Enter atau klik untuk menempel ke aplikasimu") } else { l(en, "Click copies again  ·  Alt+Shift+V pastes right away", "Klik untuk menyalin lagi  ·  Alt+Shift+V langsung menempel") };
+    ui.c.text(foot, x, y + h - 22.0, w, 11.0, Weight::Medium, a(TEXT_3), Align::Left);
 }
 
 fn focus(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
@@ -393,29 +546,61 @@ fn focus(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let left = f.remaining(m.now);
     let frac = 1.0 - (left / f.total.max(1.0)) as f32;
     let col = if f.phase == Phase::Work { AMBER } else { MINT };
-    let (cx, cy, r) = (x + 74.0, y + h / 2.0, 62.0);
-    ui.c.ring(cx, cy, r, 8.0, a((255, 255, 255, 20)));
-    ui.c.arc(cx, cy, r, 0.0, std::f32::consts::TAU * frac.max(0.001), 8.0, a(col));
-    ui.c.text_ex(&mmss(left), cx - r, cy - 4.0, r * 2.0, 26.0, Weight::Heavy, -0.02, a(TEXT), Align::Center, None);
-    let phase = if f.phase == Phase::Work { l(en, "Focus", "Fokus") } else { l(en, "Break", "Istirahat") };
-    ui.c.text(phase, cx - r, cy + 22.0, r * 2.0, 11.5, Weight::Semibold, a(col), Align::Center);
-    let rx = x + 168.0;
-    let rw = w - 168.0;
-    ui.c.text_ex(l(en, "Focus timer", "Timer fokus"), rx, y + 46.0, rw, 19.0, Weight::Heavy, -0.02, a(TEXT), Align::Left, None);
-    let rounds = format!("{} {}", f.rounds, l(en, "rounds done today", "ronde selesai hari ini"));
-    ui.c.text(&rounds, rx, y + 70.0, rw, 12.0, Weight::Medium, a(TEXT_2), Align::Left);
-    let chips = [15u32, 25, 45, 50];
-    let cw = (rw - 18.0) / 4.0;
-    for (i, mins) in chips.iter().enumerate() {
-        let on = m.cfg.focus_minutes == *mins;
-        let bx = rx + i as f32 * (cw + 6.0);
-        let style = if on { Style::Accent } else { Style::Quiet };
-        ui.button(bx, y + 98.0, cw, 30.0, &format!("{mins}m"), style, Action::FocusMinutes(*mins));
+    // A dial with a mark for every minute of the hour; the lit ones are left.
+    let (cx, cy, r) = (x + 92.0, y + h / 2.0, 88.0);
+    let on = (60.0 * (1.0 - frac)).ceil() as usize;
+    for i in 0..60 {
+        let t = std::f32::consts::TAU * i as f32 / 60.0;
+        let (dx, dy) = (t.sin(), -t.cos());
+        let long = if i % 5 == 0 { 11.0 } else { 7.5 };
+        let lit = i < on;
+        let c = if lit { mix(col, (255, 120, 96, 255), if f.phase == Phase::Work { i as f32 / 60.0 * 0.6 } else { 0.0 }) } else { (255, 255, 255, 34) };
+        ui.c.line(&[(cx + dx * (r - long), cy + dy * (r - long)), (cx + dx * r, cy + dy * r)], if i % 5 == 0 { 2.6 } else { 1.9 }, a(c));
     }
-    let label = if f.running { l(en, "Pause", "Jeda") } else if f.active() { l(en, "Resume", "Lanjut") } else { l(en, "Start", "Mulai") };
-    ui.button(rx, y + 146.0, rw - 98.0, 38.0, label, Style::Primary, Action::FocusStartPause);
-    ui.button(rx + rw - 90.0, y + 146.0, 90.0, 38.0, l(en, "Reset", "Ulang"), Style::Quiet, Action::FocusReset);
-    ui.c.text(l(en, "Keeps running when the island hides in fullscreen.", "Tetap berjalan saat island sembunyi di layar penuh."), rx, y + 206.0, rw, 11.0, Weight::Medium, a(TEXT_3), Align::Left);
+    ui.c.glow_rect(cx - 70.0, cy - 70.0, 140.0, 140.0, 70.0, cx, cy + 10.0, 66.0, a(with_alpha(col, if f.running { 0.16 } else { 0.07 })));
+    let big = if left >= 6000.0 { 30.0 } else { 34.0 };
+    ui.c.text_ex(&mmss(left), cx - r, cy - 5.0, r * 2.0, big, Weight::Heavy, -0.03, a(TEXT), Align::Center, None);
+    let phase = match (f.phase, f.running || !f.active()) {
+        (Phase::Work, true) => l(en, "Focus", "Fokus"),
+        (Phase::Break, true) => l(en, "Break", "Istirahat"),
+        _ => l(en, "Paused", "Dijeda"),
+    };
+    ui.c.text(phase, cx - r, cy + 22.0, r * 2.0, 12.0, Weight::Semibold, a(col), Align::Center);
+
+    let rx = x + 208.0;
+    let rw = w - 208.0;
+    ui.c.text_ex(l(en, "Focus timer", "Timer fokus"), rx, y + 32.0, rw - 40.0, 19.0, Weight::Heavy, -0.02, a(TEXT), Align::Left, None);
+    // One dot for each round of a set of four.
+    for i in 0..4u32 {
+        let done = f.rounds > 0 && i <= (f.rounds - 1) % 4;
+        ui.c.circle(rx + 4.0 + i as f32 * 13.0, y + 60.0, 3.6, a(if done { AMBER } else { (255, 255, 255, 40) }));
+    }
+    ui.c.text(&format!("{} {}", f.rounds, l(en, "rounds today", "ronde hari ini")), rx + 60.0, y + 60.0, rw - 60.0, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
+
+    let label = |ui: &mut Ui, s: &str, cy: f32| {
+        ui.c.text(s, rx, cy, 76.0, 12.5, Weight::Medium, a(TEXT_2), Align::Left);
+    };
+    let unit = l(en, "min", "mnt");
+    label(ui, l(en, "Focus", "Fokus"), y + 99.0);
+    ui.stepper(rx + 76.0, y + 82.0, rw - 76.0, 34.0, &format!("{} {unit}", m.cfg.focus_minutes), Action::FocusStep(-5), Action::FocusStep(5), alpha);
+    let presets = [15u32, 25, 45, 60, 90];
+    let gap = 5.0;
+    let cw = (rw - gap * 4.0) / 5.0;
+    for (i, mins) in presets.iter().enumerate() {
+        let style = if m.cfg.focus_minutes == *mins { Style::Accent } else { Style::Quiet };
+        ui.button(rx + i as f32 * (cw + gap), y + 124.0, cw, 28.0, &mins.to_string(), style, Action::FocusMinutes(*mins));
+    }
+    label(ui, l(en, "Break", "Istirahat"), y + 179.0);
+    ui.stepper(rx + 76.0, y + 162.0, rw - 76.0, 34.0, &format!("{} {unit}", m.cfg.break_minutes), Action::BreakStep(-1), Action::BreakStep(1), alpha);
+    ui.c.text(l(en, "Continue by itself", "Lanjut otomatis"), rx, y + 217.0, rw - 50.0, 12.5, Weight::Medium, a(TEXT_2), Align::Left);
+    ui.switch(rx + rw - 40.0, y + 205.5, m.cfg.focus_auto, Action::Toggle(Setting::FocusAuto));
+
+    let go = if f.running { l(en, "Pause", "Jeda") } else if f.active() { l(en, "Resume", "Lanjut") } else { l(en, "Start", "Mulai") };
+    let by = y + h - 104.0;
+    ui.button(rx, by, rw - 96.0, 42.0, go, Style::Primary, Action::FocusStartPause);
+    ui.icon_button(rx + rw - 88.0, by, 42.0, Icon::Refresh, Style::Quiet, Action::FocusReset);
+    ui.icon_button(rx + rw - 42.0, by, 42.0, Icon::Skip, Style::Quiet, Action::FocusSkip);
+    wrap(ui.c, l(en, "Scroll or type a number for any length from 1 to 180 minutes.", "Gulir atau ketik angka untuk durasi bebas, 1 sampai 180 menit."), rx, y + h - 42.0, rw, 11.0, 15.0, 2, a(TEXT_3));
 }
 
 fn agent(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
@@ -569,10 +754,10 @@ fn controls(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
     let a = |c: Color| with_alpha(c, alpha);
     let s = &m.stats;
     title(ui, l(en, "System", "Sistem"), x, y, alpha);
-    gauge(ui, x + 44.0, y + 104.0, 36.0, s.cpu / 100.0, "CPU", &format!("{:.0}%", s.cpu), if s.cpu > 80.0 { AMBER } else { MINT }, alpha);
-    gauge(ui, x + 136.0, y + 104.0, 36.0, s.ram_pct / 100.0, "RAM", &format!("{:.0}%", s.ram_pct), if s.ram_pct > 85.0 { AMBER } else { BLUE }, alpha);
-    let ix = x + 196.0;
-    let iw = w - 196.0;
+    gauge(ui, x + 46.0, y + 112.0, 42.0, s.cpu / 100.0, "CPU", &format!("{:.0}%", s.cpu), if s.cpu > 80.0 { AMBER } else { MINT }, alpha);
+    gauge(ui, x + 148.0, y + 112.0, 42.0, s.ram_pct / 100.0, "RAM", &format!("{:.0}%", s.ram_pct), if s.ram_pct > 85.0 { AMBER } else { BLUE }, alpha);
+    let ix = x + 212.0;
+    let iw = w - 212.0;
     let info = [
         (l(en, "Memory", "Memori"), format!("{:.1} / {:.1} GB", s.ram_used_gb, s.ram_total_gb)),
         (l(en, "Wisp uses", "Wisp memakai"), format!("{:.1} MB", s.own_mb)),
@@ -586,15 +771,23 @@ fn controls(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
             Some((p, c)) => format!("{p}%{}", if c { l(en, " charging", " mengisi") } else { "" }),
             None => l(en, "plugged in", "listrik").into(),
         }),
+        (l(en, "Free disk", "Disk kosong"), format!("{:.0} / {:.0} GB", s.disk.0, s.disk.1)),
+        (l(en, "Network", "Jaringan"), format!("↓ {}  ↑ {}", rate(s.net_down), rate(s.net_up))),
     ];
     for (i, (k, v)) in info.iter().enumerate() {
-        let ry = y + 66.0 + i as f32 * 22.0;
-        ui.c.text(k, ix, ry, iw / 2.0, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
-        ui.c.text(v, ix + iw / 2.0 - 20.0, ry, iw / 2.0 + 20.0, 11.5, Weight::Semibold, a(TEXT), Align::Right);
+        let ry = y + 64.0 + i as f32 * 20.0;
+        ui.c.text(k, ix, ry, 84.0, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
+        ui.c.text(v, ix + 84.0, ry, iw - 84.0, 11.5, Weight::Semibold, a(TEXT), Align::Right);
     }
-    ui.hit(ix, y + 66.0 + 2.0 * 22.0 - 10.0, iw, 20.0, Action::Ping);
-    // Audio output
-    let oy = y + 168.0;
+    ui.hit(ix, y + 64.0 + 2.0 * 20.0 - 10.0, iw, 20.0, Action::Ping);
+    // Volume, then where the sound goes.
+    if let Some((pct, muted)) = m.volume {
+        let vy = y + 194.0;
+        icons::draw(ui.c, if muted || pct == 0 { Icon::VolumeOff } else { Icon::Speaker }, x + 9.0, vy, 16.0, a(TEXT_2));
+        ui.slider(x + 30.0, vy, w - 80.0, pct as f32 / 100.0, a(if muted { TEXT_3 } else { WHITE }), Action::VolumeBar);
+        ui.c.text(&format!("{pct}%"), x + w - 44.0, vy, 44.0, 12.5, Weight::Bold, a(TEXT), Align::Right);
+    }
+    let oy = y + 224.0;
     ui.caption(l(en, "Sound output", "Output suara"), x, oy);
     let mut ox = x;
     for o in m.outputs.iter().take(4) {
@@ -641,6 +834,12 @@ fn controls(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
     }
 }
 
+/// "1.2 MB/s"
+fn rate(bytes: f32) -> String {
+    let k = bytes / 1024.0;
+    if k < 1000.0 { format!("{k:.0} KB") } else { format!("{:.1} MB", k / 1024.0) }
+}
+
 fn settings(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let en = m.en();
     let a = |c: Color| with_alpha(c, alpha);
@@ -650,46 +849,35 @@ fn settings(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
         ("ID", !c.en(), Action::Language(false)),
         ("EN", c.en(), Action::Language(true)),
     ]);
-    let voice = format!("{} ({})", l(en, "Voice typing", "Ketik suara"), c.voice_shortcut());
-    let rows: [(&str, bool, Setting); 11] = [
-        (l(en, "Synced lyrics", "Lirik sinkron"), c.lyrics, Setting::Lyrics),
-        (l(en, "Translate lyrics", "Terjemahkan lirik"), c.translate, Setting::Translate),
-        (l(en, "Volume and battery HUD", "HUD volume dan baterai"), c.hud, Setting::Hud),
-        (l(en, "Date next to the clock", "Tanggal di samping jam"), c.clock_date, Setting::ClockDate),
-        (l(en, "Show downloads", "Tampilkan unduhan"), c.downloads, Setting::Downloads),
-        (l(en, "Mic and camera dots", "Titik mikrofon dan kamera"), c.privacy_dots, Setting::PrivacyDots),
-        (l(en, "Slim when a window is maximized", "Ramping saat jendela penuh"), c.compact_when_maximized, Setting::Compact),
-        (l(en, "Hide in fullscreen", "Sembunyi di layar penuh"), c.hide_in_fullscreen, Setting::HideFullscreen),
-        (l(en, "Banners", "Banner notifikasi"), c.notifications, Setting::Notifications),
-        (&voice, c.voice, Setting::Voice),
-        (l(en, "Start with Windows", "Mulai bersama Windows"), c.autostart, Setting::Autostart),
+    let voice = format!("{}  {}", l(en, "Dictate", "Dikte"), c.voice_shortcut());
+    let tiles: [(Icon, &str, bool, Setting); 12] = [
+        (Icon::Lyrics, l(en, "Synced lyrics", "Lirik sinkron"), c.lyrics, Setting::Lyrics),
+        (Icon::Translate, l(en, "Translate lyrics", "Terjemahkan lirik"), c.translate, Setting::Translate),
+        (Icon::Clip, l(en, "Clipboard history", "Riwayat clipboard"), c.clipboard, Setting::Clipboard),
+        (Icon::Mic, &voice, c.voice, Setting::Voice),
+        (Icon::Speaker, l(en, "Volume and battery", "Volume dan baterai"), c.hud, Setting::Hud),
+        (Icon::Sliders, l(en, "Scroll for volume", "Gulir untuk volume"), c.wheel_volume, Setting::WheelVolume),
+        (Icon::Bell, l(en, "Wisp's messages", "Pesan dari Wisp"), c.notifications, Setting::Notifications),
+        (Icon::Note, l(en, "Windows banners", "Notifikasi Windows"), c.app_banners, Setting::AppBanners),
+        (Icon::Download, l(en, "Downloads", "Unduhan"), c.downloads, Setting::Downloads),
+        (Icon::Shield, l(en, "Mic and camera dots", "Titik mik dan kamera"), c.privacy_dots, Setting::PrivacyDots),
+        (Icon::Screen, l(en, "Hide in fullscreen", "Sembunyi layar penuh"), c.hide_in_fullscreen, Setting::HideFullscreen),
+        (Icon::Play, l(en, "Start with Windows", "Mulai bersama Windows"), c.autostart, Setting::Autostart),
     ];
-    let top = y + 58.0;
-    let row = 30.0;
-    for (i, (label, on, s)) in rows.iter().enumerate() {
-        let ry = top + i as f32 * row;
-        if ui.hovered(x - 8.0, ry, w + 16.0, row) {
-            ui.c.rect(x - 8.0, ry + 1.0, w + 16.0, row - 2.0, 10.0, a((255, 255, 255, 8)));
-        }
-        ui.c.text(label, x, ry + row / 2.0, w - 60.0, 13.0, Weight::Medium, a(TEXT), Align::Left);
-        ui.switch(x + w - 40.0, ry + (row - 23.0) / 2.0, *on, Action::Toggle(*s));
-        ui.hit(x - 8.0, ry, w - 40.0, row, Action::Toggle(*s));
+    let gap = 8.0;
+    let tw = (w - gap) / 2.0;
+    let th = (h - 60.0 - 60.0) / 6.0 - gap;
+    for (i, (icon, label, on, s)) in tiles.iter().enumerate() {
+        let (tx, ty) = (x + (i % 2) as f32 * (tw + gap), y + 58.0 + (i / 2) as f32 * (th + gap));
+        let hov = ui.hovered(tx, ty, tw, th);
+        ui.c.rect(tx, ty, tw, th, 14.0, a(if hov { SURFACE_HI } else { SURFACE }));
+        ui.c.rect(tx + 7.0, ty + th / 2.0 - 14.0, 28.0, 28.0, 10.0, a(if *on { MINT } else { (255, 255, 255, 18) }));
+        icons::draw(ui.c, *icon, tx + 21.0, ty + th / 2.0, 14.0, a(if *on { (8, 34, 26, 255) } else { TEXT_2 }));
+        ui.c.text(label, tx + 44.0, ty + th / 2.0, tw - 52.0, 12.5, Weight::Semibold, a(if *on { TEXT } else { TEXT_2 }), Align::Left);
+        ui.hit(tx, ty, tw, th, Action::Toggle(*s));
     }
-    let fy = top + rows.len() as f32 * row + 8.0;
-    ui.c.text(l(en, "Shape", "Bentuk"), x, fy + 14.0, 80.0, 13.0, Weight::Medium, a(TEXT), Align::Left);
-    let pill = c.shape == crate::config::Shape::Pill;
-    ui.segmented(x + 70.0, fy, 150.0, 28.0, &[
-        ("Pill", pill, Action::Shape(crate::config::Shape::Pill)),
-        ("Notch", !pill, Action::Shape(crate::config::Shape::Notch)),
-    ]);
-    let mon = match c.monitor.as_str() {
-        "primary" => l(en, "Main screen", "Layar utama").to_string(),
-        "cursor" => l(en, "Follow cursor", "Ikuti kursor").to_string(),
-        n => format!("{} {n}", l(en, "Screen", "Layar")),
-    };
-    ui.button(x + w - 150.0, fy, 150.0, 28.0, &mon, Style::Quiet, Action::Toggle(Setting::Monitor));
     let by = y + h - 46.0;
-    ui.button(x, by, 120.0, 30.0, l(en, "All settings", "Semua setelan"), Style::Quiet, Action::OpenSettings);
+    ui.button(x, by, 120.0, 30.0, l(en, "All settings", "Semua setelan"), Style::Primary, Action::OpenSettings);
     ui.button(x + 128.0, by, 100.0, 30.0, l(en, "Data folder", "Folder data"), Style::Ghost, Action::OpenFolder);
     if let Some((ver, _)) = &m.update {
         ui.button(x + 236.0, by, 120.0, 30.0, &format!("Update {ver}"), Style::Accent, Action::About);
@@ -697,63 +885,189 @@ fn settings(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32)
     ui.button(x + w - 80.0, by, 80.0, 30.0, if m.is_sure(&Action::Quit) { l(en, "Sure?", "Yakin?") } else { l(en, "Quit", "Keluar") }, Style::Danger, Action::Quit);
 }
 
-fn today(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, _h: f32, alpha: f32) {
+fn today(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let en = m.en();
+    title(ui, l(en, "Today", "Hari ini"), x, y, alpha);
+    let page = m.day_page;
+    ui.segmented(x + w - 270.0, y + 17.0, 218.0, 30.0, &[
+        (l(en, "Day", "Hari"), page == 0, Action::DayPage(0)),
+        (l(en, "Month", "Bulan"), page == 1, Action::DayPage(1)),
+        (l(en, "Weather", "Cuaca"), page >= 2, Action::DayPage(2)),
+    ]);
+    match page {
+        0 => day(ui, m, x, y, w, alpha),
+        1 => month(ui, m, x, y, w, h, alpha),
+        _ => weather(ui, m, x, y, w, h, alpha),
+    }
+}
+
+fn no_weather(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, alpha: f32) {
+    let en = m.en();
+    let a = |c: Color| with_alpha(c, alpha);
+    super::sky::weather_icon(ui, 2, true, x + w / 2.0, y + 160.0, 2.4, alpha);
+    let (head, body) = if m.cfg.weather {
+        (l(en, "No forecast yet", "Prakiraan belum ada"), l(en, "It comes as soon as the internet answers.", "Muncul begitu internet menjawab."))
+    } else {
+        (l(en, "Weather is off", "Cuaca dimatikan"), l(en, "Turn it on in Settings, Today.", "Nyalakan di Pengaturan, Hari ini."))
+    };
+    ui.c.text(head, x, y + 206.0, w, 15.0, Weight::Bold, a(TEXT), Align::Center);
+    ui.c.text(body, x, y + 230.0, w, 12.0, Weight::Medium, a(TEXT_2), Align::Center);
+}
+
+/// Now, the next hours, and what it feels like outside.
+fn weather(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let en = m.en();
+    let a = |c: Color| with_alpha(c, alpha);
+    let Some(wx) = m.day.weather.filter(|_| m.cfg.weather) else { return no_weather(ui, m, x, y, w, alpha) };
+    let is_day = |hour: u8| match m.day.sun {
+        crate::day::Sun::Day { rise, set } => (rise..set).contains(&(hour as i32 * 60 + 30)),
+        crate::day::Sun::AlwaysUp => true,
+        crate::day::Sun::AlwaysDown => false,
+    };
+    let top = y + 62.0;
+    super::sky::card(ui, m, x, top, w, 118.0, alpha, false);
+    ui.c.rect(x, top, w, 118.0, 20.0, a((8, 10, 18, 84)));
+    ui.c.text(&m.day.city, x + 20.0, top + 24.0, 200.0, 13.0, Weight::Semibold, a(TEXT), Align::Left);
+    ui.c.text_ex(&format!("{:.0}°", wx.temp), x + 18.0, top + 66.0, 130.0, 48.0, Weight::Heavy, -0.04, a(WHITE), Align::Left, None);
+    super::sky::weather_icon(ui, wx.code, is_day((m.day.now_min / 60) as u8), x + w - 52.0, top + 44.0, 2.4, alpha);
+    ui.c.text(crate::day::weather_word(wx.code, en), x + w - 200.0, top + 80.0, 180.0, 13.0, Weight::Semibold, a(TEXT), Align::Right);
+    ui.c.text(&format!("{:.0}° / {:.0}°", wx.high, wx.low), x + w - 200.0, top + 99.0, 180.0, 12.0, Weight::Medium, a((235, 240, 248, 200)), Align::Right);
+    ui.hit(x, top, w, 118.0, Action::CityNext);
+
+    let hy = top + 128.0;
+    ui.c.rect(x, hy, w, 100.0, 18.0, a(SURFACE));
+    let n = wx.ahead.min(8).max(1) as f32;
+    let cw = (w - 16.0) / n;
+    for (i, o) in wx.hours.iter().take(wx.ahead).enumerate() {
+        let hx = x + 8.0 + cw * i as f32;
+        let name = if i == 0 { l(en, "Now", "Kini").to_string() } else { format!("{:02}", o.hour) };
+        ui.c.text(&name, hx, hy + 17.0, cw, 11.0, Weight::Semibold, a(if i == 0 { MINT } else { TEXT_2 }), Align::Center);
+        super::sky::weather_icon(ui, o.code, is_day(o.hour), hx + cw / 2.0, hy + 40.0, 1.15, alpha);
+        ui.c.text(&format!("{:.0}°", o.temp), hx, hy + 65.0, cw, 13.0, Weight::Bold, a(TEXT), Align::Center);
+        if o.rain >= 10 {
+            ui.c.text(&format!("{}%", o.rain), hx, hy + 83.0, cw, 10.5, Weight::Semibold, a(BLUE), Align::Center);
+        }
+    }
+
+    let ty = hy + 110.0;
+    let th = (y + h - 18.0 - ty).max(40.0);
+    let air = match wx.air {
+        Some((aqi, _)) => (format!("AQI {aqi}"), crate::day::air_word(aqi, en).0.to_string(), [MINT, AMBER, (255, 150, 84, 255), RED, RED][crate::day::air_word(aqi, en).1]),
+        None => ("–".into(), l(en, "Air", "Udara").into(), TEXT_2),
+    };
+    let tiles: [(Icon, String, String, Color); 4] = [
+        (Icon::Drop, format!("{}%", wx.humidity), l(en, "Humidity", "Kelembapan").into(), BLUE),
+        (Icon::Wind, format!("{:.0} km/h", wx.wind), l(en, "Wind", "Angin").into(), TEXT),
+        (Icon::Sun, format!("{:.0}°", wx.feels), l(en, "Feels like", "Terasa").into(), AMBER),
+        (Icon::Leaf, air.0, air.1, air.2),
+    ];
+    let tw = (w - 24.0) / 4.0;
+    for (i, (icon, value, label, col)) in tiles.iter().enumerate() {
+        let tx = x + (tw + 8.0) * i as f32;
+        ui.c.rect(tx, ty, tw, th, 16.0, a(SURFACE));
+        icons::draw(ui.c, *icon, tx + 20.0, ty + 20.0, 14.0, a(*col));
+        ui.c.text(value, tx + 12.0, ty + th - 34.0, tw - 18.0, 15.0, Weight::Bold, a(TEXT), Align::Left);
+        ui.c.text(label, tx + 12.0, ty + th - 15.0, tw - 16.0, 10.5, Weight::Medium, a(TEXT_2), Align::Left);
+    }
+}
+
+/// A month at a glance, and the moon of the day.
+fn month(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, _h: f32, alpha: f32) {
+    use crate::day;
+    let en = m.en();
+    let a = |c: Color| with_alpha(c, alpha);
+    let (ty, tm, td) = m.day.date;
+    if ty == 0 {
+        return;
+    }
+    let (yy, mm) = day::month_after(ty, tm, m.month);
+    let gw = 296.0;
+    let top = y + 62.0;
+    ui.c.text(&format!("{} {yy}", day::month_name(mm, en)), x + 6.0, top + 14.0, 180.0, 15.0, Weight::Bold, a(TEXT), Align::Left);
+    if m.month != 0 {
+        ui.button(x + gw - 142.0, top, 74.0, 28.0, l(en, "Today", "Hari ini"), Style::Ghost, Action::MonthStep(0));
+    }
+    ui.icon_button(x + gw - 60.0, top, 28.0, Icon::Left, Style::Ghost, Action::MonthStep(-1));
+    ui.icon_button(x + gw - 30.0, top, 28.0, Icon::Right, Style::Ghost, Action::MonthStep(1));
+    let cell = gw / 7.0;
+    let names = if en { ["S", "M", "T", "W", "T", "F", "S"] } else { ["M", "S", "S", "R", "K", "J", "S"] };
+    let start = m.day.week_start % 7;
+    for i in 0..7u32 {
+        let d = (i + start) % 7;
+        ui.c.text(names[d as usize], x + cell * i as f32, top + 48.0, cell, 11.0, Weight::Bold, a(if d == 0 { (255, 140, 130, 255) } else { TEXT_3 }), Align::Center);
+    }
+    let lead = (day::weekday(yy, mm, 1) + 7 - start) % 7;
+    let days = day::days_in_month(yy, mm);
+    let rows = (lead + days).div_ceil(7);
+    let rh = 264.0 / rows as f32;
+    for d in 1..=days {
+        let i = lead + d - 1;
+        let (cx, cy) = (x + cell * ((i % 7) as f32 + 0.5), top + 64.0 + rh * ((i / 7) as f32 + 0.5));
+        let is_today = m.month == 0 && d == td;
+        if is_today {
+            ui.c.circle(cx, cy, 16.0, a(MINT));
+        }
+        let col = if is_today { (8, 34, 26, 255) } else if (i % 7 + start) % 7 == 0 { (255, 150, 140, 255) } else { TEXT };
+        ui.c.text(&d.to_string(), cx - cell / 2.0, cy, cell, 13.5, if is_today { Weight::Bold } else { Weight::Medium }, a(col), Align::Center);
+    }
+    // The day itself, large, with its moon.
+    let sx = x + gw + 16.0;
+    let sw = w - gw - 16.0;
+    ui.c.rect(sx, top, sw, 328.0, 20.0, a(SURFACE));
+    let date = m.date_long.split(' ').next().unwrap_or_default();
+    ui.c.text(date, sx, top + 30.0, sw, 13.0, Weight::Semibold, a(MINT), Align::Center);
+    ui.c.text_ex(&td.to_string(), sx, top + 70.0, sw, 50.0, Weight::Heavy, -0.04, a(TEXT), Align::Center, None);
+    ui.c.text(day::month_name(tm, en), sx, top + 108.0, sw, 13.0, Weight::Medium, a(TEXT_2), Align::Center);
+    ui.c.rect(sx + 18.0, top + 134.0, sw - 36.0, 1.0, 0.5, a(HAIRLINE));
+    let age = day::moon(ty, tm, td);
+    super::sky::moon(ui, sx + sw / 2.0, top + 196.0, 36.0, age, alpha);
+    ui.c.text(day::moon_word(age, en), sx + 4.0, top + 256.0, sw - 8.0, 12.5, Weight::Semibold, a(TEXT), Align::Center);
+    let full = ((0.5 - age).rem_euclid(1.0) * 29.53).round() as i32;
+    let next = if full == 0 { l(en, "full tonight", "purnama malam ini").into() } else { format!("{} {full} {}", l(en, "full in", "purnama"), l(en, "days", "hari lagi")) };
+    ui.c.text(&next, sx + 4.0, top + 275.0, sw - 8.0, 11.0, Weight::Medium, a(TEXT_3), Align::Center);
+    if let Some(n) = m.day.todos.iter().filter(|t| !t.done).count().checked_sub(1) {
+        ui.c.text(&format!("{} {}", n + 1, l(en, "to do", "tugas")), sx, top + 306.0, sw, 11.5, Weight::Semibold, a(AMBER), Align::Center);
+        ui.hit(sx, top + 292.0, sw, 28.0, Action::DayPage(0));
+    }
+}
+
+fn day(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, alpha: f32) {
     let en = m.en();
     let a = |c: Color| with_alpha(c, alpha);
     let d = &m.day;
-    title(ui, l(en, "Today", "Hari ini"), x, y, alpha);
-    ui.c.text(&m.date, x + 104.0, y + 33.0, 120.0, 12.5, Weight::Medium, a(TEXT_3), Align::Left);
-    // Weather chip; a click moves to the next city.
-    let chip = match (&d.weather, m.cfg.weather) {
-        (Some(wx), true) => format!("{}  {:.0}°  {}", d.city, wx.temp, crate::day::weather_word(wx.code, en)),
-        _ => d.city.clone(),
-    };
-    let cwid = ui.c.measure(&chip, 12.0, Weight::Semibold) + 26.0;
-    let cxp = x + w - 46.0 - cwid;
-    let hov = ui.hovered(cxp, y + 19.0, cwid, 28.0);
-    ui.c.rect(cxp, y + 19.0, cwid, 28.0, 14.0, a(if hov { SURFACE_HI } else { SURFACE }));
-    ui.c.text(&chip, cxp, y + 33.0, cwid, 12.0, Weight::Semibold, a(TEXT_2), Align::Center);
-    ui.hit(cxp, y + 19.0, cwid, 28.0, Action::CityNext);
-
-    // The sun's path for today, with where it is now.
-    let py = y + 62.0;
-    ui.c.rect(x, py, w, 100.0, 18.0, a(SURFACE));
-    let (bx0, bx1, base, peak) = (x + 70.0, x + w - 70.0, py + 70.0, 50.0);
-    let arc = |t: f32| (bx0 + (bx1 - bx0) * t, base - peak * (std::f32::consts::PI * t).sin());
-    let pts: Vec<(f32, f32)> = (0..=40).map(|i| arc(i as f32 / 40.0)).collect();
-    ui.c.line(&[(x + 18.0, base), (x + w - 18.0, base)], 1.0, a(HAIRLINE));
-    ui.c.line(&pts, 2.0, a(TRACK));
-    let now = d.now_min as f32;
+    // The sky of today, with the sun or the moon where it is now.
+    let py = y + 60.0;
+    super::sky::card(ui, m, x, py, w, 104.0, alpha, true);
+    let now = d.now_min;
+    let fmt = |m: i32| if m >= 60 { format!("{}{} {}m", m / 60, l(en, "h", "j"), m % 60) } else { format!("{m}m") };
     let line = match d.sun {
         crate::day::Sun::Day { rise, set } => {
-            let (r, st) = (rise as f32, set as f32);
-            ui.c.text(&crate::day::hhmm(rise), x + 18.0, base + 14.0, 60.0, 12.0, Weight::Semibold, a(TEXT_2), Align::Left);
-            ui.c.text(&crate::day::hhmm(set), x + w - 78.0, base + 14.0, 60.0, 12.0, Weight::Semibold, a(TEXT_2), Align::Right);
-            ui.c.text(l(en, "sunrise", "terbit"), x + 18.0, base - 12.0, 60.0, 10.5, Weight::Medium, a(TEXT_3), Align::Left);
-            ui.c.text(l(en, "sunset", "terbenam"), x + w - 78.0, base - 12.0, 60.0, 10.5, Weight::Medium, a(TEXT_3), Align::Right);
-            let fmt = |m: i32| if m >= 60 { format!("{}{} {}m", m / 60, l(en, "h", "j"), m % 60) } else { format!("{m}m") };
-            if now >= r && now < st {
-                let t = (now - r) / (st - r).max(1.0);
-                let n = (t * 40.0).round() as usize;
-                ui.c.line(&pts[..=n.min(40)], 2.4, a(AMBER));
-                let (sx, sy) = arc(t);
-                ui.c.circle(sx, sy, 11.0, a(with_alpha(AMBER, 0.18)));
-                ui.c.circle(sx, sy, 5.5, a(AMBER));
-                format!("{} {}", fmt(set - d.now_min), l(en, "of daylight left", "lagi sebelum matahari terbenam"))
+            // At night the arc runs from sunset to sunrise.
+            let day = (rise..set).contains(&now);
+            let (from, to) = if day { (rise, set) } else { (set, rise) };
+            for (at, tx, al) in [(from, x + 18.0, Align::Left), (to, x + w - 78.0, Align::Right)] {
+                ui.c.text(&crate::day::hhmm(at), tx, py + 86.0, 60.0, 12.0, Weight::Semibold, a(TEXT), al);
+                ui.c.text(if at == rise { l(en, "sunrise", "terbit") } else { l(en, "sunset", "terbenam") }, tx, py + 70.0, 60.0, 10.5, Weight::Medium, a((235, 240, 248, 170)), al);
+            }
+            if day {
+                format!("{} {}", fmt(set - now), l(en, "of daylight left", "lagi sebelum matahari terbenam"))
             } else {
-                let until = if now < r { rise - d.now_min } else { rise + 1440 - d.now_min };
-                let (mx, my) = (x + w / 2.0, base + 2.0);
-                icons::draw(ui.c, Icon::Moon, mx, my - 14.0, 15.0, a(LILAC));
-                format!("{} {}", l(en, "Sunrise in", "Matahari terbit dalam"), fmt(until))
+                format!("{} {}", l(en, "Sunrise in", "Matahari terbit dalam"), fmt((rise - now).rem_euclid(1440)))
             }
         }
         crate::day::Sun::AlwaysUp => l(en, "The sun stays up all day", "Matahari tidak terbenam hari ini").to_string(),
         crate::day::Sun::AlwaysDown => l(en, "The sun stays down all day", "Matahari tidak terbit hari ini").to_string(),
     };
-    ui.c.text(&line, x + 80.0, base + 14.0, w - 160.0, 12.5, Weight::Semibold, a(TEXT), Align::Center);
+    ui.c.text(&line, x + 80.0, py + 86.0, w - 160.0, 12.5, Weight::Semibold, a(TEXT), Align::Center);
+    ui.c.text(&d.city, x + 18.0, py + 20.0, 150.0, 12.5, Weight::Bold, a(TEXT), Align::Left);
+    if let Some(wx) = d.weather.filter(|_| m.cfg.weather) {
+        ui.c.text(&format!("{:.0}°  {}", wx.temp, crate::day::weather_word(wx.code, en)), x + w - 218.0, py + 20.0, 200.0, 12.5, Weight::Semibold, a(TEXT), Align::Right);
+        ui.hit(x + w - 180.0, py + 4.0, 176.0, 32.0, Action::DayPage(2));
+    }
+    ui.hit(x + 4.0, py + 4.0, 120.0, 32.0, Action::CityNext);
 
     // World clock.
-    let cy0 = py + 112.0;
+    let cy0 = py + 114.0;
     let n = d.clocks.len().max(1) as f32;
     let cw = (w - 8.0 * (n - 1.0)) / n;
     for (i, (name, time, diff)) in d.clocks.iter().enumerate() {

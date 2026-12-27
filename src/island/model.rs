@@ -24,18 +24,30 @@ pub struct Media {
     pub read_at: f64,
     pub art: Option<Picture>,
     pub accent: Option<Color>,
+    /// Colours of the cover's left and right side.
+    pub wash: Option<(Color, Color)>,
     pub can_seek: bool,
     /// When playback stopped; a paused song leaves the closed island after a while.
     pub paused_at: f64,
     /// Until then a position just chosen by the person beats what the player
     /// reports, because players answer a jump with a delay.
     pub hold_until: f64,
+    /// Players Windows knows of; with more than one the person can switch.
+    pub players: usize,
 }
 
 /// How long a paused song stays in the closed island, in seconds.
 pub const PAUSED_FOR: f64 = 30.0;
 /// How long the mouse rests before the idle island shows more.
 const GLANCE_AFTER: f64 = 0.28;
+/// Something that just began leads the closed island for this long, then it
+/// makes room for what is watched all the time.
+const LEAD_FOR: f64 = 4.0;
+/// The timer takes the lead again for its last seconds.
+const LAST_CALL: f64 = 60.0;
+/// Size of a bubble beside the island, and the space before it.
+pub const BUBBLE: f32 = 34.0;
+pub const BUBBLE_GAP: f32 = 7.0;
 /// An activity without news for this long is over.
 const ACTIVITY_FOR: f64 = 20.0 * 60.0;
 
@@ -131,7 +143,10 @@ impl ToastKind {
     }
 }
 
-#[derive(Clone, Debug)]
+/// The icon of the app a banner came from.
+pub type AppIcon = std::sync::Arc<Picture>;
+
+#[derive(Clone)]
 pub struct Toast {
     pub kind: ToastKind,
     pub title: String,
@@ -141,6 +156,7 @@ pub struct Toast {
     pub go: Option<Tab>,
     /// The file a click shows in its folder.
     pub file: Option<std::path::PathBuf>,
+    pub icon: Option<AppIcon>,
 }
 
 impl Toast {
@@ -164,7 +180,7 @@ pub struct Download {
     pub paused: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Notice {
     pub at: u64,
     pub kind: ToastKind,
@@ -174,6 +190,7 @@ pub struct Notice {
     pub go: Option<Tab>,
     /// The file a click shows in its folder.
     pub file: Option<std::path::PathBuf>,
+    pub icon: Option<AppIcon>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -216,6 +233,11 @@ pub struct Stats {
     pub ping_failed: bool,
     pub battery: Option<(u8, bool)>,
     pub uptime_h: f32,
+    /// Bytes per second.
+    pub net_down: f32,
+    pub net_up: f32,
+    /// Free and whole size of the Windows disk in GB.
+    pub disk: (f32, f32),
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -268,6 +290,7 @@ pub enum Tab {
     Music,
     Today,
     Inbox,
+    Clip,
     Transfer,
     Focus,
     Agent,
@@ -289,7 +312,6 @@ pub enum Setting {
     PrivacyDots,
     Voice,
     VoiceStop,
-    Monitor,
     Weather,
     SysPill,
     CodexAuto,
@@ -299,6 +321,14 @@ pub enum Setting {
     Clock24,
     UpdateCheck,
     ReduceMotion,
+    FocusAuto,
+    FocusSound,
+    Clipboard,
+    CopyBubble,
+    AgentBubble,
+    AppBanners,
+    WheelVolume,
+    AirQuality,
 }
 
 /// Something the user clicked.
@@ -320,6 +350,25 @@ pub enum Action {
     FocusStartPause,
     FocusReset,
     FocusMinutes(u32),
+    /// Longer or shorter by so many minutes.
+    FocusStep(i32),
+    BreakStep(i32),
+    /// Ends this part of the timer now and goes on to the next one.
+    FocusSkip,
+    /// Shows another player.
+    PlayerNext,
+    /// The volume slider; the host turns a press or drag into a level.
+    VolumeBar,
+    /// Uses something from the clipboard history again.
+    ClipUse(u64),
+    ClipPin(u64),
+    ClipDelete(u64),
+    ClipClear,
+    ClipFind,
+    /// The page of the Today section: day, month or weather.
+    DayPage(u8),
+    /// Months forward or back in the calendar; 0 returns to this month.
+    MonthStep(i32),
     PulseSource(usize),
     PulseMask,
     PulseWatch,
@@ -373,6 +422,14 @@ pub enum Effect {
     MediaNext,
     MediaPrev,
     MediaSeek(f64),
+    MediaPlayer,
+    ClipUse(u64),
+    /// Pinned things changed; save them.
+    ClipSave,
+    /// Pictures of the clipboard history that are no longer needed.
+    ClipForget(Vec<std::path::PathBuf>),
+    ClipWatch,
+    AppBanners,
     SaveSettings,
     SaveLyricOffset(f64),
     Translate,
@@ -430,6 +487,18 @@ pub struct DayView {
     pub weather: Option<crate::day::Weather>,
     pub water: u8,
     pub todos: Vec<crate::day::Todo>,
+    /// The city's date.
+    pub date: (i32, u32, u32),
+    /// First day of the week in this Windows: 0 for Sunday.
+    pub week_start: u32,
+}
+
+/// Something small beside the closed island.
+#[derive(Clone, Copy)]
+pub struct Bubble {
+    pub what: Compact,
+    /// 0 hidden inside the island, 1 out.
+    pub grow: Spring,
 }
 
 pub struct Shapes {
@@ -503,11 +572,39 @@ pub struct Island {
     pub lyric_anim: Spring,
     pub last_lyric: Option<usize>,
     pub day: DayView,
+    /// Right of the island, then left of it.
+    pub bubbles: [Bubble; 2],
+    /// Since when the timer, the activity and the downloads run.
+    began: [Option<f64>; 3],
+    pub clips: crate::clip::Clips,
+    /// What is searched for in the clipboard history.
+    pub clip_query: String,
+    /// The row chosen with the arrow keys.
+    pub clip_at: usize,
+    /// Opened with the shortcut: a click pastes into the app in front.
+    pub clip_paste: bool,
+    /// Something was just copied; its bubble shows until then.
+    pub copied_until: f64,
+    /// Files are held over the island.
+    pub dropping: Option<usize>,
+    pub day_page: u8,
+    pub month: i32,
+    /// Level (0 to 100) and mute of the default output.
+    pub volume: Option<(u8, bool)>,
+    /// A timer part ended; the host plays the sound.
+    pub chime: bool,
+    /// Digits typed for the timer, and when the last one came.
+    pub typed: Option<(u32, f64)>,
 }
 
 pub fn l<'a>(en: bool, english: &'a str, indonesian: &'a str) -> &'a str {
     if en { english } else { indonesian }
 }
+
+/// Rows that fit in the lists of the open island.
+pub const INBOX_ROWS: usize = 5;
+pub const CLIP_ROWS: usize = 6;
+pub const SHELF_ROWS: usize = 5;
 
 pub const SHADOW_PAD: f32 = 26.0;
 pub const EXPANDED_W: f32 = 540.0;
@@ -571,6 +668,19 @@ impl Island {
             lyric_anim: Spring::with(1.0, 220.0, 28.0),
             last_lyric: None,
             day: DayView::default(),
+            bubbles: [Bubble { what: Compact::Copied, grow: Spring::with(0.0, 300.0, 25.0) }; 2],
+            began: [None; 3],
+            clips: Default::default(),
+            clip_query: String::new(),
+            clip_at: 0,
+            clip_paste: false,
+            copied_until: 0.0,
+            dropping: None,
+            day_page: 0,
+            month: 0,
+            volume: None,
+            chime: false,
+            typed: None,
         };
         s.focus.left = s.cfg.focus_minutes as f64 * 60.0;
         s.focus.total = s.focus.left;
@@ -591,46 +701,128 @@ impl Island {
         !self.expanded && self.hover.is_some() && self.hover_at > 0.0 && self.now - self.hover_at >= GLANCE_AFTER && self.compact() == Compact::Idle
     }
 
-    /// The single thing the compact island shows right now.
+    /// What the middle of the closed island shows.
+    ///
+    /// Short things interrupt: a voice, a drop, the tour, a message, a volume
+    /// change. Everything that goes on for longer shares the island: one
+    /// leads, up to two others wait in bubbles beside it (see `going_on`).
     pub fn compact(&self) -> Compact {
         if matches!(self.voice, Voice::Listening { .. } | Voice::Transcribing | Voice::Preparing(_)) {
             return Compact::Voice;
         }
+        if self.dropping.is_some() {
+            return Compact::Drop;
+        }
         if self.tour.is_some() {
             return Compact::Tour;
         }
-        if let Some(t) = &self.toast {
-            if t.until > self.now {
-                return Compact::Toast;
-            }
+        if self.toast.as_ref().is_some_and(|t| t.until > self.now) {
+            return Compact::Toast;
         }
-        if let Some((_, until)) = &self.hud {
-            if *until > self.now {
-                return Compact::Hud;
-            }
+        if self.hud.as_ref().is_some_and(|(_, until)| *until > self.now) {
+            return Compact::Hud;
         }
-        if self.activity.is_some() || self.activity_done.as_ref().is_some_and(|(_, u)| *u > self.now) {
-            return Compact::Activity;
+        match self.going_on()[0] {
+            Some(c) => c,
+            None if self.peek => Compact::Peek,
+            None => Compact::Idle,
+        }
+    }
+
+    /// Everything that goes on right now, the most fitting for the middle
+    /// first:
+    ///
+    /// 1. A timer in its last minute: it is about to need an answer.
+    /// 2. What just began or just ended, for a few seconds.
+    /// 3. Playing music: its lyrics change all the time and need the width,
+    ///    while a timer or a percentage reads just as well in a bubble.
+    /// 4. The timer, then an activity, then a download.
+    /// 5. Paused music, and last the pinned quota.
+    fn going_on(&self) -> [Option<Compact>; 6] {
+        let new = |i: usize| self.began[i].is_some_and(|t| self.now - t < LEAD_FOR);
+        let mut found = [(u8::MAX, Compact::Idle); 6];
+        let mut n = 0;
+        let mut put = |rank: u8, c: Compact| {
+            found[n] = (rank, c);
+            n += 1;
+        };
+        if self.focus.running {
+            put(if self.focus.remaining(self.now) <= LAST_CALL { 0 } else if new(0) { 1 } else { 5 }, Compact::Focus);
+        }
+        if self.activity_done.as_ref().is_some_and(|(_, u)| *u > self.now) {
+            put(2, Compact::Activity);
+        } else if self.activity.is_some() {
+            put(if new(1) { 2 } else { 6 }, Compact::Activity);
         }
         if self.cfg.downloads && !self.downloads.is_empty() {
-            return Compact::Download;
-        }
-        if self.focus.running {
-            return Compact::Focus;
-        }
-        if self.peek {
-            return Compact::Peek;
+            put(if new(2) { 3 } else { 7 }, Compact::Download);
         }
         let m = &self.media;
-        if m.available && (m.playing || !m.title.is_empty() && self.now - m.paused_at < PAUSED_FOR) {
-            return Compact::Media;
-        }
-        if let Some(w) = self.cfg.pulse_watch {
-            if !self.pulse[w].is_empty() {
-                return Compact::Watch;
+        // The slim line over a maximized window stays free of music.
+        if m.available && !self.peek {
+            if m.playing {
+                put(4, Compact::Media);
+            } else if !m.title.is_empty() && self.now - m.paused_at < PAUSED_FOR {
+                put(8, Compact::Media);
             }
         }
-        Compact::Idle
+        if !self.peek && self.cfg.pulse_watch.is_some_and(|w| !self.pulse[w].is_empty()) {
+            put(9, Compact::Watch);
+        }
+        found[..n].sort_unstable_by_key(|f| f.0);
+        found.map(|(rank, c)| (rank < u8::MAX).then_some(c))
+    }
+
+    /// What waits in the bubbles, most important first.
+    pub fn beside(&self) -> [Option<Compact>; 2] {
+        let lead = self.compact();
+        if self.expanded || matches!(lead, Compact::Voice | Compact::Drop | Compact::Tour | Compact::Toast) {
+            return [None; 2];
+        }
+        let copied = (self.now < self.copied_until).then_some(Compact::Copied);
+        let agent = (self.cfg.agent_bubble && !self.peek && self.agents.iter().any(|a| a.busy)).then_some(Compact::Agent);
+        // A quota already says which agent it belongs to.
+        let agent = agent.filter(|_| lead != Compact::Watch);
+        let rest = self.going_on().into_iter().skip(1);
+        let mut all = std::iter::once(copied).chain(rest).chain([agent]).flatten().filter(|_| !self.peek || copied.is_some());
+        [all.next(), all.next()]
+    }
+
+    /// Moves the bubbles; one that stays keeps its side.
+    fn move_bubbles(&mut self, dt: f32) -> bool {
+        let want = self.beside();
+        let kept = |b: &Bubble| b.grow.target == 1.0 && want.contains(&Some(b.what));
+        let keep = [kept(&self.bubbles[0]), kept(&self.bubbles[1])];
+        let taken = [0, 1].map(|i| keep[i].then_some(self.bubbles[i].what));
+        let mut new = want.into_iter().flatten().filter(|w| !taken.contains(&Some(*w)));
+        let mut moving = false;
+        for (b, keep) in self.bubbles.iter_mut().zip(keep) {
+            if !keep {
+                match new.next() {
+                    Some(w) => {
+                        b.what = w;
+                        // Another thing on the same side pops out again.
+                        b.grow.value = b.grow.value.min(0.6);
+                        b.grow.set(1.0);
+                    }
+                    None => b.grow.set(0.0),
+                }
+            }
+            moving |= b.grow.step(dt);
+        }
+        moving
+    }
+
+    /// Puts the bubbles where they end up, for pictures.
+    pub fn settle_bubbles(&mut self) {
+        for _ in 0..400 {
+            self.move_bubbles(0.016);
+        }
+    }
+
+    /// Room for bubbles on each side of the island.
+    pub fn side_room(&self) -> f32 {
+        if self.bubbles.iter().any(|b| b.grow.value > 0.0 || b.grow.target > 0.0) { BUBBLE + BUBBLE_GAP + 4.0 } else { 0.0 }
     }
 
     pub fn current_lyric(&self) -> Option<usize> {
@@ -649,14 +841,15 @@ impl Island {
     pub fn target_size(&self) -> (f32, f32, f32) {
         if self.expanded {
             let h = match self.tab {
-                Tab::Music => 304.0,
-                Tab::Today => 414.0,
-                Tab::Inbox => 330.0,
-                Tab::Transfer => 352.0,
-                Tab::Focus => 304.0,
+                Tab::Music => 356.0,
+                Tab::Today => 420.0,
+                Tab::Inbox => 356.0,
+                Tab::Clip => 396.0,
+                Tab::Transfer => 380.0,
+                Tab::Focus => 356.0,
                 Tab::Agent => 396.0,
-                Tab::Controls => 340.0,
-                Tab::Settings => 486.0,
+                Tab::Controls => 374.0,
+                Tab::Settings => 420.0,
             };
             return (EXPANDED_W, h, 34.0);
         }
@@ -685,6 +878,9 @@ impl Island {
             Compact::Toast => (392.0, if self.toast.as_ref().is_some_and(|t| t.long()) { 94.0 } else { 78.0 }),
             Compact::Voice => (if matches!(self.voice, Voice::Listening { .. }) { 372.0 } else { 300.0 }, 46.0),
             Compact::Tour => (440.0, 168.0),
+            Compact::Drop => (360.0, 92.0),
+            // These two only live in bubbles.
+            Compact::Agent | Compact::Copied => (122.0, 36.0),
         };
         (w, h, if h > 60.0 { 28.0 } else { h / 2.0 })
     }
@@ -722,6 +918,10 @@ impl Island {
         if self.focus.running && self.focus.ends_at <= now {
             self.finish_focus_phase();
         }
+        let on = [self.focus.running, self.activity.is_some(), self.cfg.downloads && !self.downloads.is_empty()];
+        for (b, on) in self.began.iter_mut().zip(on) {
+            *b = if on { b.or(Some(now)) } else { None };
+        }
         let lyric = self.current_lyric();
         if lyric != self.last_lyric {
             self.last_lyric = lyric;
@@ -743,6 +943,7 @@ impl Island {
         for s in [&mut self.shape.w, &mut self.shape.h, &mut self.shape.r, &mut self.shape.content, &mut self.lyric_anim] {
             moving |= s.step(dt * motion);
         }
+        moving |= self.move_bubbles(dt * motion);
         if self.media.playing || self.ambient() {
             self.eq_phase = (self.eq_phase + dt * 6.0) % (std::f32::consts::TAU * 8.0);
         }
@@ -756,7 +957,7 @@ impl Island {
 
     /// True while the island's shape is still moving (open, close, resize).
     pub fn morphing(&self) -> bool {
-        !(self.shape.w.settled() && self.shape.h.settled() && self.shape.r.settled() && self.shape.content.settled() && self.lyric_anim.settled())
+        !(self.shape.w.settled() && self.shape.h.settled() && self.shape.r.settled() && self.shape.content.settled() && self.lyric_anim.settled() && self.bubbles.iter().all(|b| b.grow.settled()))
     }
 
     /// Something small keeps moving: music dots, a spinner, the voice level.
@@ -764,10 +965,14 @@ impl Island {
         if self.expanded {
             return self.tab == Tab::Music && self.media.available && self.media.playing;
         }
+        if self.bubbles.iter().any(|b| b.grow.target > 0.0 && b.what == Compact::Media) && self.media.playing {
+            return true;
+        }
         match self.compact() {
             Compact::Media => self.media.playing,
             Compact::Activity => self.activity.as_ref().is_some_and(|a| a.progress.is_none()),
-            Compact::Voice | Compact::Download => true,
+            Compact::Voice => true,
+            Compact::Download => self.downloads.iter().any(|d| !d.paused),
             _ => false,
         }
     }
@@ -792,6 +997,13 @@ impl Island {
         }
         if visible && self.hover_at > 0.0 && self.now - self.hover_at < GLANCE_AFTER && self.compact() == Compact::Idle {
             next = next.min(self.hover_at + GLANCE_AFTER - self.now);
+        }
+        if visible {
+            for t in self.began.iter().flatten().map(|t| t + LEAD_FOR).chain([self.copied_until]) {
+                if t > self.now {
+                    next = next.min(t - self.now + 0.01);
+                }
+            }
         }
         if self.focus.running {
             next = next.min(if visible { 1.0 } else { self.focus.ends_at - self.now });
@@ -847,6 +1059,18 @@ impl Island {
         }
     }
 
+    /// A banner another app showed in Windows.
+    pub fn app_banner(&mut self, app: &str, title: &str, body: &str, icon: Option<AppIcon>) {
+        let head = if title.is_empty() || title == app { app.to_string() } else { format!("{title} · {app}") };
+        self.push_toast_to(ToastKind::Info, &head, body, None);
+        self.inbox[0].icon = icon.clone();
+        if self.cfg.notifications {
+            if let Some(t) = self.toasts.back_mut().or(self.toast.as_mut()).filter(|t| t.title == head) {
+                t.icon = icon;
+            }
+        }
+    }
+
     /// The outcome of something the person just did. It shows even when
     /// banners are off, or the button would seem to do nothing. The inbox
     /// stays free of it.
@@ -856,12 +1080,12 @@ impl Island {
 
     /// Keeps a message in the inbox without a banner or an unread dot.
     pub fn keep(&mut self, kind: ToastKind, title: &str, body: &str) {
-        self.inbox.insert(0, Notice { at: crate::pulse::now(), kind, title: title.into(), body: body.into(), go: None, file: None });
+        self.inbox.insert(0, Notice { at: crate::pulse::now(), kind, title: title.into(), body: body.into(), go: None, file: None, icon: None });
         self.inbox.truncate(60);
     }
 
     fn banner(&mut self, kind: ToastKind, title: &str, body: &str, go: Option<Tab>) {
-        let mut t = Toast { kind, title: title.into(), body: body.into(), until: 0.0, go, file: None };
+        let mut t = Toast { kind, title: title.into(), body: body.into(), until: 0.0, go, file: None, icon: None };
         t.until = self.now + t.shown_for();
         if self.toast.as_ref().is_some_and(|t| t.until > self.now) {
             if self.toasts.len() < 5 {
@@ -878,30 +1102,79 @@ impl Island {
         }
     }
 
+    /// Sets the focus length. A round that already runs gets longer or
+    /// shorter with it.
     pub fn set_focus_minutes(&mut self, m: u32) {
+        let m = m.max(self.spent(Phase::Work)).clamp(1, 180);
         self.cfg.focus_minutes = m;
-        if !self.focus.running {
-            self.focus.phase = Phase::Work;
-            self.focus.left = m as f64 * 60.0;
-            self.focus.total = self.focus.left;
+        self.stretch(Phase::Work, m);
+    }
+
+    pub fn set_break_minutes(&mut self, m: u32) {
+        let m = m.max(self.spent(Phase::Break)).clamp(1, 60);
+        self.cfg.break_minutes = m;
+        self.stretch(Phase::Break, m);
+    }
+
+    /// The shortest length that does not end the part that runs now.
+    fn spent(&self, phase: Phase) -> u32 {
+        let f = &self.focus;
+        if f.active() && f.phase == phase { ((f.total - f.remaining(self.now)) / 60.0) as u32 + 1 } else { 1 }
+    }
+
+    fn stretch(&mut self, phase: Phase, minutes: u32) {
+        let f = &mut self.focus;
+        let total = minutes as f64 * 60.0;
+        if !f.active() && phase == Phase::Work {
+            f.phase = Phase::Work;
+            f.left = total;
+            f.total = total;
+        } else if f.phase == phase {
+            let done = f.total - f.remaining(self.now);
+            let left = (total - done).max(1.0);
+            f.total = total;
+            f.left = left;
+            f.ends_at = self.now + left;
+        }
+    }
+
+    /// A digit typed on the Focus page: "9", then "0", makes 90 minutes.
+    pub fn type_minutes(&mut self, digit: u32) {
+        if self.focus.running {
+            return;
+        }
+        let before = self.typed.filter(|(_, at)| self.now - at < 1.6).map_or(0, |(n, _)| n);
+        let n = if before * 10 + digit > 180 { digit } else { before * 10 + digit };
+        self.typed = Some((n, self.now));
+        if n > 0 {
+            self.set_focus_minutes(n);
         }
     }
 
     fn finish_focus_phase(&mut self) {
         let en = self.en();
-        let (next, mins, title, body) = match self.focus.phase {
-            Phase::Work => {
-                self.focus.rounds += 1;
-                (Phase::Break, self.cfg.break_minutes, l(en, "Focus done", "Fokus selesai"), l(en, "Time for a short break", "Waktunya istirahat sebentar"))
-            }
-            Phase::Break => (Phase::Work, self.cfg.focus_minutes, l(en, "Break over", "Istirahat selesai"), l(en, "Ready for the next round", "Siap untuk ronde berikutnya")),
+        let (title, body) = match self.focus.phase {
+            Phase::Work => (l(en, "Focus done", "Fokus selesai"), l(en, "Time for a short break", "Waktunya istirahat sebentar")),
+            Phase::Break => (l(en, "Break over", "Istirahat selesai"), l(en, "Ready for the next round", "Siap untuk ronde berikutnya")),
         };
-        let (title, body) = (title.to_string(), body.to_string());
+        if self.focus.phase == Phase::Work {
+            self.focus.rounds += 1;
+        }
+        self.next_phase(self.cfg.focus_auto);
+        self.chime = self.cfg.focus_sound;
+        self.push_toast_to(ToastKind::Done, title, body, Some(Tab::Focus));
+    }
+
+    fn next_phase(&mut self, run: bool) {
+        let (next, mins) = match self.focus.phase {
+            Phase::Work => (Phase::Break, self.cfg.break_minutes),
+            Phase::Break => (Phase::Work, self.cfg.focus_minutes),
+        };
         self.focus.phase = next;
         self.focus.total = mins as f64 * 60.0;
         self.focus.left = self.focus.total;
-        self.focus.running = false;
-        self.push_toast_to(ToastKind::Done, &title, &body, Some(Tab::Focus));
+        self.focus.ends_at = self.now + self.focus.left;
+        self.focus.running = run;
     }
 
     /// The person pressed this a moment ago and is asked to confirm.
@@ -912,16 +1185,47 @@ impl Island {
     /// Rows of the open list and how many fit, for the mouse wheel.
     pub fn list_len(&self) -> (usize, usize) {
         match self.tab {
-            Tab::Inbox => (self.inbox.len(), 4 - if self.cfg.downloads { self.downloads.len().min(2) } else { 0 }),
-            Tab::Transfer if self.transfer.running => (self.transfer.items.len(), 3),
-            Tab::Today => (self.day.todos.len(), 3),
+            Tab::Inbox => (self.inbox.len(), INBOX_ROWS - if self.cfg.downloads { self.downloads.len().min(2) } else { 0 }),
+            Tab::Clip => (self.clips.found(&self.clip_query).len(), CLIP_ROWS),
+            Tab::Transfer => (self.transfer.items.len(), if self.transfer.running { 3 } else { SHELF_ROWS }),
+            Tab::Today if self.day_page == 0 => (self.day.todos.len(), 3),
             _ => (0, 0),
         }
     }
 
     pub fn wheel(&mut self, up: bool) {
+        match self.tab {
+            Tab::Focus => return self.set_focus_minutes(if up { self.cfg.focus_minutes + 1 } else { self.cfg.focus_minutes.saturating_sub(1) }),
+            Tab::Today if self.day_page == 1 => {
+                self.month = (self.month + if up { -1 } else { 1 }).clamp(-1200, 1200);
+                return;
+            }
+            _ => {}
+        }
         let (n, fit) = self.list_len();
         self.scroll = if up { self.scroll.saturating_sub(1) } else { (self.scroll + 1).min(n.saturating_sub(fit)) };
+    }
+
+    /// Moves the chosen row of the clipboard history and keeps it in view.
+    pub fn clip_move(&mut self, down: bool) {
+        let n = self.clips.found(&self.clip_query).len();
+        self.clip_at = if down { (self.clip_at + 1).min(n.saturating_sub(1)) } else { self.clip_at.saturating_sub(1) };
+        self.scroll = self.first_row(n, CLIP_ROWS).clamp((self.clip_at + 1).saturating_sub(CLIP_ROWS), self.clip_at);
+    }
+
+    /// Opens a section; what was open before is left tidy.
+    pub fn open(&mut self, t: Tab) {
+        self.tab = t;
+        self.scroll = 0;
+        self.month = 0;
+        self.typed = None;
+        self.clip_query.clear();
+        self.clip_at = 0;
+        self.clip_paste = false;
+        self.expanded = true;
+        if t == Tab::Inbox {
+            self.unread = 0;
+        }
     }
 
     /// The first row to draw; lists can shrink while they are scrolled.
@@ -942,26 +1246,42 @@ impl Island {
                         fx.push(Effect::Reveal(f));
                         return fx;
                     }
-                    self.tab = t.and_then(|t| t.go).unwrap_or(Tab::Inbox);
-                    self.scroll = 0;
-                } else if self.compact() == Compact::Download {
-                    self.tab = Tab::Inbox;
-                    self.scroll = 0;
-                }
-                self.expanded = true;
-                if self.tab == Tab::Inbox {
-                    self.unread = 0;
+                    self.open(t.and_then(|t| t.go).unwrap_or(Tab::Inbox));
+                } else {
+                    // The island opens on what it is showing.
+                    let t = self.compact().tab().unwrap_or(self.tab);
+                    self.open(t);
                 }
             }
             Action::Collapse => self.expanded = false,
-            Action::Tab(t) => {
-                self.tab = t;
+            Action::Tab(t) => self.open(t),
+            Action::PlayerNext => fx.push(Effect::MediaPlayer),
+            Action::VolumeBar => {}
+            Action::ClipFind => {
+                self.clip_query.clear();
+                self.clip_at = 0;
                 self.scroll = 0;
-                self.expanded = true;
-                if t == Tab::Inbox {
-                    self.unread = 0;
-                }
             }
+            Action::ClipUse(id) => fx.push(Effect::ClipUse(id)),
+            Action::ClipPin(id) => {
+                self.clips.pin(id);
+                fx.push(Effect::ClipSave);
+            }
+            Action::ClipDelete(id) => {
+                fx.push(Effect::ClipForget(self.clips.remove(id)));
+                fx.push(Effect::ClipSave);
+            }
+            Action::ClipClear => {
+                fx.push(Effect::ClipForget(self.clips.clear()));
+                self.scroll = 0;
+                self.clip_at = 0;
+            }
+            Action::DayPage(p) => {
+                self.day_page = p.min(2);
+                self.month = 0;
+                self.scroll = 0;
+            }
+            Action::MonthStep(d) => self.month = if d == 0 { 0 } else { (self.month + d).clamp(-1200, 1200) },
             Action::PlayPause => {
                 self.media.set_playing(!self.media.playing, self.now);
                 fx.push(Effect::MediaPlayPause);
@@ -1027,6 +1347,21 @@ impl Island {
                 self.set_focus_minutes(m);
                 fx.push(Effect::SaveSettings);
             }
+            Action::FocusStep(d) => {
+                // Steps land on round numbers: 25, 30, 35.
+                let m = self.cfg.focus_minutes as i32;
+                let to = if d > 0 { (m / d + 1) * d } else { (m - 1).div_euclid(-d) * -d };
+                self.set_focus_minutes(to.max(1) as u32);
+                fx.push(Effect::SaveSettings);
+            }
+            Action::BreakStep(d) => {
+                self.set_break_minutes((self.cfg.break_minutes as i32 + d).max(1) as u32);
+                fx.push(Effect::SaveSettings);
+            }
+            Action::FocusSkip => {
+                let run = self.focus.running;
+                self.next_phase(run);
+            }
             Action::PulseSource(i) => {
                 self.pulse_source = i.min(2);
                 self.pulse_picked = true;
@@ -1074,22 +1409,26 @@ impl Island {
                     Setting::Clock24 => c.clock_24h = !c.clock_24h,
                     Setting::UpdateCheck => c.update_check = !c.update_check,
                     Setting::ReduceMotion => c.reduce_motion = !c.reduce_motion,
+                    Setting::FocusAuto => c.focus_auto = !c.focus_auto,
+                    Setting::FocusSound => c.focus_sound = !c.focus_sound,
+                    Setting::CopyBubble => c.copy_bubble = !c.copy_bubble,
+                    Setting::AgentBubble => c.agent_bubble = !c.agent_bubble,
+                    Setting::WheelVolume => c.wheel_volume = !c.wheel_volume,
+                    Setting::AirQuality => {
+                        c.air_quality = !c.air_quality;
+                        fx.push(Effect::Weather);
+                    }
+                    Setting::Clipboard => {
+                        c.clipboard = !c.clipboard;
+                        fx.push(Effect::ClipWatch);
+                    }
+                    Setting::AppBanners => {
+                        c.app_banners = !c.app_banners;
+                        fx.push(Effect::AppBanners);
+                    }
                     Setting::Autostart => {
                         c.autostart = !c.autostart;
                         fx.push(Effect::ApplyAutostart(c.autostart));
-                    }
-                    Setting::Monitor => {
-                        let n = self.monitors.max(1);
-                        c.monitor = match c.monitor.as_str() {
-                            "primary" => "cursor".into(),
-                            "cursor" if n > 1 => "1".into(),
-                            "cursor" => "primary".into(),
-                            m => match m.parse::<usize>() {
-                                Ok(i) if i < n => (i + 1).to_string(),
-                                _ => "primary".into(),
-                            },
-                        };
-                        fx.push(Effect::Reposition);
                     }
                 }
                 fx.push(Effect::SaveSettings);
@@ -1238,6 +1577,26 @@ pub enum Compact {
     Toast,
     Voice,
     Tour,
+    /// Files are held over the island.
+    Drop,
+    /// Only as a bubble: an agent at work, and something just copied.
+    Agent,
+    Copied,
+}
+
+impl Compact {
+    /// The section with more about it.
+    pub fn tab(self) -> Option<Tab> {
+        Some(match self {
+            Compact::Media => Tab::Music,
+            Compact::Focus => Tab::Focus,
+            Compact::Activity | Compact::Download => Tab::Inbox,
+            Compact::Watch | Compact::Agent => Tab::Agent,
+            Compact::Copied => Tab::Clip,
+            Compact::Idle => Tab::Today,
+            _ => return None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1263,10 +1622,149 @@ mod tests {
         i.tick(103.0);
         assert_eq!(i.compact(), Compact::Media, "HUD expires");
         i.apply_agent(crate::agent::Message { from: None, cmd: crate::agent::Command::Activity { title: "Build".into(), detail: None, progress: Some(10) } });
+        i.tick(103.1);
         assert_eq!(i.compact(), Compact::Activity);
         i.push_toast(ToastKind::Info, "Hi", "there");
         assert_eq!(i.compact(), Compact::Toast);
         assert_eq!(i.unread, 1);
+    }
+
+    fn playing(i: &mut Island) {
+        i.media.available = true;
+        i.media.title = "Song".into();
+        i.media.playing = true;
+    }
+
+    fn work(i: &mut Island) {
+        i.activity = Some(Activity { title: "Build".into(), detail: None, progress: Some(10) });
+        i.activity_at = i.now;
+    }
+
+    #[test]
+    fn music_and_timer_share_the_island() {
+        let mut i = island();
+        playing(&mut i);
+        i.handle(Action::FocusStartPause);
+        i.tick(100.1);
+        assert_eq!((i.compact(), i.beside()[0]), (Compact::Focus, Some(Compact::Media)), "the start of the timer is shown");
+        i.tick(105.0);
+        assert_eq!((i.compact(), i.beside()[0]), (Compact::Media, Some(Compact::Focus)), "then lyrics lead and the timer waits beside them");
+        i.tick(100.0 + 24.0 * 60.0 + 5.0);
+        assert_eq!((i.compact(), i.beside()[0]), (Compact::Focus, Some(Compact::Media)), "the last minute belongs to the timer");
+        i.tick(100.0 + 25.0 * 60.0 + 1.0);
+        assert_eq!(i.compact(), Compact::Toast);
+        assert_eq!(i.beside(), [None; 2], "a message stands alone");
+    }
+
+    #[test]
+    fn every_pair_has_an_order() {
+        // Without music the timer leads, then the activity, then a download.
+        let mut i = island();
+        i.handle(Action::FocusStartPause);
+        work(&mut i);
+        i.downloads = vec![Download { name: "a".into(), bytes: 1, speed: 1.0, paused: false }];
+        i.tick(101.0);
+        i.tick(110.0);
+        assert_eq!((i.compact(), i.beside()), (Compact::Focus, [Some(Compact::Activity), Some(Compact::Download)]));
+        // Music leads all of them; two bubbles are the most.
+        playing(&mut i);
+        assert_eq!((i.compact(), i.beside()), (Compact::Media, [Some(Compact::Focus), Some(Compact::Activity)]));
+        // Paused music steps back and leaves after a while.
+        i.media.set_playing(false, 110.0);
+        assert_eq!(i.compact(), Compact::Focus);
+        i.focus.running = false;
+        i.activity = None;
+        assert_eq!((i.compact(), i.beside()), (Compact::Download, [Some(Compact::Media), None]));
+        i.tick(145.0);
+        assert_eq!(i.beside(), [None; 2]);
+        // The volume covers the middle for a moment, the bubbles stay.
+        playing(&mut i);
+        i.show_hud(Hud::Volume { pct: 1, muted: false });
+        assert_eq!((i.compact(), i.beside()[0]), (Compact::Hud, Some(Compact::Download)));
+        // Voice typing gets the island for itself.
+        i.voice = Voice::Transcribing;
+        assert_eq!((i.compact(), i.beside()), (Compact::Voice, [None; 2]));
+    }
+
+    #[test]
+    fn a_new_download_shows_itself_first() {
+        let mut i = island();
+        playing(&mut i);
+        i.tick(100.5);
+        i.downloads = vec![Download { name: "a".into(), bytes: 1, speed: 1.0, paused: false }];
+        i.tick(101.0);
+        assert_eq!(i.compact(), Compact::Download);
+        assert!(i.next_wake(true) <= 4.02);
+        i.tick(105.1);
+        assert_eq!((i.compact(), i.beside()[0]), (Compact::Media, Some(Compact::Download)));
+    }
+
+    #[test]
+    fn bubbles_keep_their_side() {
+        let mut i = island();
+        playing(&mut i);
+        work(&mut i);
+        i.handle(Action::FocusStartPause);
+        i.tick(101.0);
+        let mut t = 110.0;
+        let run = |i: &mut Island, t: &mut f64| {
+            for _ in 0..200 {
+                *t += 0.016;
+                i.tick(*t);
+            }
+        };
+        run(&mut i, &mut t);
+        assert_eq!((i.bubbles[0].what, i.bubbles[1].what), (Compact::Activity, Compact::Focus), "the build was out first and stays");
+        i.activity = None;
+        run(&mut i, &mut t);
+        assert_eq!((i.bubbles[0].grow.value, i.bubbles[1].what), (0.0, Compact::Focus));
+        assert!(!i.morphing());
+    }
+
+    #[test]
+    fn copied_and_agents_are_bubbles() {
+        let mut i = island();
+        i.copied_until = 101.5;
+        assert_eq!((i.compact(), i.beside()[0]), (Compact::Idle, Some(Compact::Copied)));
+        i.tick(102.0);
+        i.agents = vec![crate::live::Session { slot: 1, id: "a".into(), name: "x".into(), busy: true, since: 0 }];
+        assert_eq!(i.beside(), [Some(Compact::Agent), None]);
+        i.cfg.agent_bubble = false;
+        assert_eq!(i.beside(), [None; 2]);
+    }
+
+    #[test]
+    fn any_focus_length() {
+        let mut i = island();
+        for (d, m) in [(5, 30), (5, 35), (-5, 30)] {
+            i.handle(Action::FocusStep(d));
+            assert_eq!(i.cfg.focus_minutes, m);
+        }
+        i.type_minutes(9);
+        i.type_minutes(0);
+        assert_eq!((i.cfg.focus_minutes, i.focus.left), (90, 5400.0));
+        i.handle(Action::FocusStep(-5));
+        i.handle(Action::FocusMinutes(37));
+        i.handle(Action::FocusStep(-5));
+        assert_eq!(i.cfg.focus_minutes, 35);
+        i.handle(Action::FocusMinutes(1));
+        i.handle(Action::FocusStep(-5));
+        assert_eq!(i.cfg.focus_minutes, 1, "never below a minute");
+        i.handle(Action::FocusMinutes(900));
+        assert_eq!(i.cfg.focus_minutes, 180);
+        // A running round follows the new length and keeps what is done.
+        i.handle(Action::FocusMinutes(20));
+        i.handle(Action::FocusStartPause);
+        i.tick(100.0 + 600.0);
+        i.handle(Action::FocusMinutes(30));
+        assert_eq!(i.focus.remaining(i.now), 1200.0);
+        i.handle(Action::FocusMinutes(5));
+        assert_eq!((i.cfg.focus_minutes, i.focus.remaining(i.now)), (11, 60.0), "it never cuts a round off");
+        i.cfg.focus_auto = true;
+        i.tick(761.0);
+        assert!(i.focus.running && i.focus.phase == Phase::Break && i.chime);
+        i.handle(Action::FocusSkip);
+        assert!(i.focus.phase == Phase::Work && i.focus.running);
     }
 
     #[test]
@@ -1292,9 +1790,6 @@ mod tests {
         assert_eq!(i.toasts.len(), 2);
         i.tick(104.0);
         assert_eq!(i.toast.as_ref().unwrap().title, "t1");
-        i.monitors = 2;
-        let mons: Vec<String> = (0..4).map(|_| { i.handle(Action::Toggle(Setting::Monitor)); i.cfg.monitor.clone() }).collect();
-        assert_eq!(mons, ["cursor", "1", "2", "primary"]);
         assert!(i.handle(Action::Toggle(Setting::Autostart)).contains(&Effect::ApplyAutostart(true)));
     }
 
@@ -1327,7 +1822,7 @@ mod tests {
     fn lists_scroll_only_as_far_as_they_go() {
         let mut i = island();
         i.tab = Tab::Inbox;
-        i.inbox = (0..6).map(|_| Notice { at: 0, kind: ToastKind::Info, title: String::new(), body: String::new(), go: None, file: None }).collect();
+        i.inbox = (0..7).map(|_| Notice { at: 0, kind: ToastKind::Info, title: String::new(), body: String::new(), go: None, file: None, icon: None }).collect();
         (0..9).for_each(|_| i.wheel(false));
         assert_eq!(i.scroll, 2);
         i.inbox.truncate(4);

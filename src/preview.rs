@@ -34,6 +34,10 @@ fn settle(m: &mut Island) {
     m.shape.r.snap(r);
     m.shape.content.snap(1.0);
     m.lyric_anim.snap(1.0);
+    // Let the bubbles come out, without moving the clock.
+    let now = m.now;
+    m.settle_bubbles();
+    m.now = now;
 }
 
 fn shot(m: &mut Island, text: &mut Text, dir: &Path, name: &str) -> std::io::Result<()> {
@@ -61,7 +65,7 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     for (i, (min, code)) in [(345, 0), (560, 1), (820, 2), (930, 61), (1075, 0), (1330, 0), (120, 3)].into_iter().enumerate() {
         m.day.now_min = min;
         m.clock = crate::day::hhmm(min);
-        m.day.weather = Some(crate::day::Weather { temp: 31.0, rain_mm: 0.0, code });
+        m.day.weather = Some(crate::day::Weather { temp: 31.0, rain_mm: 0.0, code, ..Default::default() });
         m.cfg.clock_date = i % 2 == 0;
         m.unread = if i == 2 { 3 } else { 0 };
         shot(&mut m, &mut text, dir, &format!("01-idle-{i}.png"))?;
@@ -72,7 +76,7 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.unread = 0;
     m.clock = "13:40".into();
     m.day.now_min = 820;
-    m.day.weather = Some(crate::day::Weather { temp: 31.0, rain_mm: 0.0, code: 1 });
+    m.day.weather = Some(crate::day::Weather { temp: 31.0, rain_mm: 0.0, code: 1, ..Default::default() });
     m.cfg.clock_date = true;
     m.privacy = (true, false);
     shot(&mut m, &mut text, dir, "02-idle-date-mic.png")?;
@@ -96,6 +100,7 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
         duration: 212.0,
         read_at: m.now,
         accent: Some(art.accent()),
+        wash: Some(art.sides()),
         art: Some(art),
         can_seek: true,
         ..Default::default()
@@ -182,10 +187,10 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.cfg.claude_auto = true;
     m.tab = Tab::Inbox;
     m.inbox = vec![
-        Notice { at: t - 40, kind: ToastKind::File, title: "Photo from phone".into(), body: "IMG_2041.jpg saved to Downloads".into(), go: Some(Tab::Transfer), file: None },
-        Notice { at: t - 600, kind: ToastKind::Claude, title: "Claude Code is done".into(), body: "Release checklist · 4m".into(), go: Some(Tab::Agent), file: None },
-        Notice { at: t - 4000, kind: ToastKind::Codex, title: "Codex quota low".into(), body: "7d window has 13% left".into(), go: Some(Tab::Agent), file: None },
-        Notice { at: t - 9000, kind: ToastKind::Done, title: "Focus done".into(), body: "Time for a short break".into(), go: Some(Tab::Focus), file: None },
+        Notice { at: t - 40, kind: ToastKind::File, title: "Photo from phone".into(), body: "IMG_2041.jpg saved to Downloads".into(), go: Some(Tab::Transfer), file: None, icon: None },
+        Notice { at: t - 600, kind: ToastKind::Claude, title: "Claude Code is done".into(), body: "Release checklist · 4m".into(), go: Some(Tab::Agent), file: None, icon: None },
+        Notice { at: t - 4000, kind: ToastKind::Codex, title: "Codex quota low".into(), body: "7d window has 13% left".into(), go: Some(Tab::Agent), file: None, icon: None },
+        Notice { at: t - 9000, kind: ToastKind::Done, title: "Focus done".into(), body: "Time for a short break".into(), go: Some(Tab::Focus), file: None, icon: None },
     ];
     pointed(&mut m, &mut text, |a| *a == Action::Tab(Tab::Agent));
     let (_, f) = render::render(&m, &mut text, 1.0);
@@ -212,7 +217,8 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.focus.rounds = 2;
     shot(&mut m, &mut text, dir, "25-focus.png")?;
     m.tab = Tab::Controls;
-    m.stats = Stats { cpu: 23.0, ram_pct: 61.0, ram_used_gb: 9.8, ram_total_gb: 16.0, own_mb: 4.1, ping_ms: Some(18), ping_running: false, ping_failed: false, battery: Some((82, true)), uptime_h: 5.0 };
+    m.stats = Stats { cpu: 23.0, ram_pct: 61.0, ram_used_gb: 9.8, ram_total_gb: 16.0, own_mb: 4.1, ping_ms: Some(18), ping_running: false, ping_failed: false, battery: Some((82, true)), uptime_h: 5.0, net_down: 2_400_000.0, net_up: 180_000.0, disk: (182.0, 512.0) };
+    m.volume = Some((62, false));
     m.outputs = vec![
         AudioOut { id: "a".into(), name: "Speakers".into(), kind: Some(DeviceKind::Speaker), default: false },
         AudioOut { id: "b".into(), name: "Buds Pro".into(), kind: Some(DeviceKind::Bluetooth), default: true },
@@ -230,7 +236,7 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
         sun: crate::day::sun_times(c, 2026, 12, 27, 420),
         now_min: 13 * 60 + 40,
         clocks: vec![("London".into(), "06:40".into(), -420), ("New York".into(), "01:40".into(), -720), ("Tokyo".into(), "15:40".into(), 120)],
-        weather: Some(crate::day::Weather { temp: 31.0, rain_mm: 0.0, code: 2 }),
+        weather: Some(crate::day::Weather { temp: 31.0, rain_mm: 0.0, code: 2, ..Default::default() }),
         water: 5,
         todos: vec![
             todo(2, "Send the slides to Rani", false, false, Some(15 * 60)),
@@ -238,14 +244,76 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
             todo(3, "Review the pull request", false, false, None),
             todo(4, "Morning walk", true, true, Some(6 * 60)),
         ],
+        date: (2026, 12, 27),
+        week_start: 1,
     };
     shot(&mut m, &mut text, dir, "29-today.png")?;
+    m.day.now_min = 21 * 60 + 5;
+    shot(&mut m, &mut text, dir, "29a-today-night.png")?;
+    m.day.now_min = 13 * 60 + 40;
+    m.day_page = 1;
+    shot(&mut m, &mut text, dir, "29b-month.png")?;
+    m.day_page = 2;
+    let hour = |hour, temp, code, rain| crate::day::Hour { hour, temp, code, rain };
+    m.day.weather = Some(crate::day::Weather {
+        temp: 31.0, rain_mm: 0.0, code: 2, feels: 36.0, humidity: 68, wind: 11.0, high: 32.0, low: 25.0,
+        hours: [hour(13, 31.0, 2, 5), hour(14, 32.0, 1, 5), hour(15, 31.0, 61, 45), hour(16, 29.0, 95, 80), hour(17, 28.0, 61, 60), hour(18, 27.0, 3, 20), hour(19, 26.0, 2, 10), hour(20, 26.0, 0, 5)],
+        ahead: 8,
+        air: Some((112, 40.2)),
+    });
+    shot(&mut m, &mut text, dir, "29c-weather.png")?;
+    m.day_page = 0;
+    m.tab = Tab::Clip;
+    shot(&mut m, &mut text, dir, "2a-clip-empty.png")?;
+    use crate::clip::What;
+    let app = |s: &str| s.to_string();
+    m.clips.add(What::Files(vec!["C:/work/report-final.pdf".into(), "C:/work/b".into()]), app("Explorer"), None, t - 5000);
+    m.clips.add(What::Text("Meeting moved to 15:00, room 4. Bring the printed slides and the adapter for the projector.".into()), app("Teams"), None, t - 900);
+    m.clips.add(What::Text("#4ad0a4".into()), app("Figma"), None, t - 700);
+    let small = Picture::from_rgba(2, 2, &[90, 70, 220, 255, 240, 160, 90, 255, 60, 120, 230, 255, 250, 210, 150, 255]);
+    m.clips.add(What::Picture { file: "x.png".into(), w: 1920, h: 1080 }, app("Snipping Tool"), small, t - 300);
+    m.clips.add(What::Text("https://github.com/gege010/wisp-island".into()), app("Edge"), None, t - 120);
+    m.clips.add(What::Text("cargo build --release".into()), app("Terminal"), None, t - 20);
+    m.clips.pin(5);
+    pointed(&mut m, &mut text, |a| *a == Action::ClipUse(3));
+    shot(&mut m, &mut text, dir, "2b-clip.png")?;
+    m.hover = None;
+    m.clip_query = "rep".into();
+    shot(&mut m, &mut text, dir, "2c-clip-search.png")?;
     m.expanded = false;
     m.focus.running = false;
     m.media.available = false;
     m.tour = Some(0);
     shot(&mut m, &mut text, dir, "28-tour.png")?;
     m.tour = None;
+    m.dropping = Some(3);
+    shot(&mut m, &mut text, dir, "14-drop.png")?;
+    m.dropping = None;
+    // One leads, the others wait in bubbles.
+    m.media.available = true;
+    m.focus.running = true;
+    m.focus.total = 1500.0;
+    m.focus.ends_at = m.now + 17.0 * 60.0;
+    m.tick(m.now + 5.0);
+    shot(&mut m, &mut text, dir, "15-music-timer.png")?;
+    m.activity = Some(Activity { title: "Building release".into(), detail: None, progress: Some(62) });
+    m.activity_at = m.now;
+    m.tick(m.now + 5.0);
+    shot(&mut m, &mut text, dir, "15b-music-timer-build.png")?;
+    m.media.set_playing(false, m.now);
+    shot(&mut m, &mut text, dir, "15c-timer-build.png")?;
+    m.activity = None;
+    m.focus.running = false;
+    m.media.available = false;
+    m.copied_until = m.now + 2.0;
+    shot(&mut m, &mut text, dir, "15d-copied-agent.png")?;
+    m.copied_until = 0.0;
+    m.agents.clear();
+    for (i, k) in crate::theme::INKS.iter().enumerate() {
+        m.cfg.ink = k.key.into();
+        shot(&mut m, &mut text, dir, &format!("16{i}-ink.png"))?;
+    }
+    m.cfg.ink = "obsidian".into();
     m.cfg.pulse_watch = Some(0);
     shot(&mut m, &mut text, dir, "13-pulse-pinned.png")?;
     crate::ui::settings_window::preview(dir, &mut text)?;

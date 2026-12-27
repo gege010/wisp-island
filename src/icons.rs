@@ -53,6 +53,18 @@ pub enum Icon {
     Lyrics,
     Calendar,
     Drop,
+    Clip,
+    Tray,
+    Search,
+    Link,
+    Image,
+    Wind,
+    Skip,
+    Palette,
+    Leaf,
+    Shield,
+    Left,
+    Right,
     Claude,
     Codex,
     Gemini,
@@ -73,6 +85,96 @@ pub fn draw(c: &mut Canvas, icon: Icon, cx: f32, cy: f32, size: f32, col: Color)
                 pb.close();
             }, col);
         }
+        Icon::Clip => {
+            let (x, y) = p(3.0, 3.0);
+            c.stroke_rect(x - w / 2.0, y - w / 2.0, 10.0 * u + w, 11.4 * u + w, 2.6 * u, w, col);
+            let (x, y) = p(5.4, 1.2);
+            c.rect(x, y, 5.2 * u, 3.4 * u, 1.3 * u, col);
+            c.line(&[p(5.8, 8.0), p(10.2, 8.0)], w, col);
+            c.line(&[p(5.8, 11.0), p(8.6, 11.0)], w, col);
+        }
+        Icon::Tray => {
+            c.line(&[p(2.0, 9.0), p(2.0, 13.4), p(14.0, 13.4), p(14.0, 9.0)], w, col);
+            c.line(&[p(8.0, 2.0), p(8.0, 9.6)], w, col);
+            c.line(&[p(4.8, 6.6), p(8.0, 9.8), p(11.2, 6.6)], w, col);
+        }
+        Icon::Search => {
+            let m = p(7.0, 7.0);
+            c.ring(m.0, m.1, 4.4 * u, w, col);
+            c.line(&[p(10.4, 10.4), p(13.6, 13.6)], w, col);
+        }
+        Icon::Link => {
+            c.line(&[p(6.2, 9.8), p(9.8, 6.2)], w, col);
+            c.path_stroke(|pb| {
+                let (a, b, d, e) = (p(7.2, 4.6), p(9.0, 2.8), p(13.2, 7.0), p(11.4, 8.8));
+                pb.move_to(a.0, a.1);
+                pb.line_to(b.0, b.1);
+                let q = p(11.4, 0.6);
+                let r = p(15.4, 4.6);
+                pb.cubic_to(q.0, q.1, r.0, r.1, d.0, d.1);
+                pb.line_to(e.0, e.1);
+                let (a, b, d, e) = (p(8.8, 11.4), p(7.0, 13.2), p(2.8, 9.0), p(4.6, 7.2));
+                pb.move_to(a.0, a.1);
+                pb.line_to(b.0, b.1);
+                let q = p(4.6, 15.4);
+                let r = p(0.6, 11.4);
+                pb.cubic_to(q.0, q.1, r.0, r.1, d.0, d.1);
+                pb.line_to(e.0, e.1);
+            }, w, col);
+        }
+        Icon::Image => {
+            let (x, y) = p(2.0, 3.0);
+            c.stroke_rect(x - w / 2.0, y - w / 2.0, 12.0 * u + w, 10.0 * u + w, 2.4 * u, w, col);
+            let m = p(5.6, 6.4);
+            c.circle(m.0, m.1, 1.2 * u, col);
+            c.line(&[p(3.0, 11.6), p(6.4, 8.8), p(8.4, 10.4), p(11.0, 7.4), p(13.4, 10.0)], w, col);
+        }
+        Icon::Wind => {
+            for (y, x1, turn) in [(5.4, 9.0, -1.0), (8.4, 12.0, -1.0), (11.0, 7.4, 1.0)] {
+                let (a, b, d, e) = (p(2.0, y), p(x1, y), p(x1 + 2.6, y + 1.2 * turn), p(x1 - 0.6, y + 2.8 * turn));
+                c.path_stroke(|pb| {
+                    pb.move_to(a.0, a.1);
+                    pb.line_to(b.0, b.1);
+                    pb.cubic_to(d.0, b.1, d.0, e.1, e.0, e.1);
+                }, w, col);
+            }
+        }
+        Icon::Skip => {
+            c.line(&[p(4.0, 3.6), p(9.6, 8.0), p(4.0, 12.4)], w, col);
+            c.line(&[p(12.2, 3.6), p(12.2, 12.4)], w, col);
+        }
+        Icon::Palette => {
+            let m = p(8.0, 8.0);
+            c.ring(m.0, m.1, 5.8 * u, w, col);
+            for (x, y) in [(5.6, 7.0), (8.0, 5.2), (10.4, 7.0)] {
+                let q = p(x, y);
+                c.circle(q.0, q.1, 1.0 * u, col);
+            }
+        }
+        Icon::Leaf => {
+            c.path_stroke(|pb| {
+                let (t, e) = (p(13.4, 2.6), p(3.4, 11.4));
+                let (a, b, d, f) = (p(5.0, 2.4), p(1.4, 6.6), p(5.4, 14.6), p(13.6, 13.4));
+                pb.move_to(t.0, t.1);
+                pb.cubic_to(a.0, a.1, b.0, b.1, e.0, e.1);
+                pb.cubic_to(d.0, d.1, f.0, f.1, t.0, t.1);
+                pb.close();
+            }, w, col);
+            c.line(&[p(2.4, 13.8), p(4.6, 11.0), p(9.4, 7.0)], w, col);
+        }
+        Icon::Shield => {
+            c.path_stroke(|pb| {
+                let (t, r, b, l) = (p(8.0, 1.8), p(13.2, 3.8), p(8.0, 14.4), p(2.8, 3.8));
+                let (r2, l2) = (p(13.2, 10.6), p(2.8, 10.6));
+                pb.move_to(t.0, t.1);
+                pb.line_to(r.0, r.1);
+                pb.cubic_to(r.0, r2.1, r2.0 - 1.4 * u, r2.1 + 1.6 * u, b.0, b.1);
+                pb.cubic_to(l2.0 + 1.4 * u, l2.1 + 1.6 * u, l.0, l2.1, l.0, l.1);
+                pb.close();
+            }, w, col);
+        }
+        Icon::Left => c.line(&[p(10.0, 3.4), p(5.4, 8.0), p(10.0, 12.6)], w * 1.15, col),
+        Icon::Right => c.line(&[p(6.0, 3.4), p(10.6, 8.0), p(6.0, 12.6)], w * 1.15, col),
         Icon::Pause => {
             let (x1, y1) = p(4.0, 2.8);
             c.rect(x1, y1, 2.8 * u, 10.4 * u, 1.0 * u, col);
@@ -188,13 +290,13 @@ pub fn draw(c: &mut Canvas, icon: Icon, cx: f32, cy: f32, size: f32, col: Color)
             c.line(&[p(3.0, 13.8), p(13.0, 13.8)], w, col);
         }
         Icon::Calendar => {
-            let (x, y) = p(2.5, 3.5);
-            c.stroke_rect(x, y, 11.0 * u, 10.5 * u, 2.2 * u, w, col);
-            c.line(&[p(2.5, 6.8), p(13.5, 6.8)], w, col);
-            c.line(&[p(5.5, 2.0), p(5.5, 4.6)], w, col);
-            c.line(&[p(10.5, 2.0), p(10.5, 4.6)], w, col);
-            let (dx, dy) = p(9.2, 9.0);
-            c.rect(dx, dy, 2.4 * u, 2.4 * u, 0.6 * u, col);
+            let (x, y) = p(2.0, 3.0);
+            c.stroke_rect(x, y, 12.0 * u, 11.2 * u, 3.0 * u, w, col);
+            c.line(&[p(2.4, 6.9), p(13.6, 6.9)], w, col);
+            c.line(&[p(5.4, 1.7), p(5.4, 4.0)], w, col);
+            c.line(&[p(10.6, 1.7), p(10.6, 4.0)], w, col);
+            let (dx, dy) = p(10.4, 10.6);
+            c.circle(dx, dy, 1.25 * u, col);
         }
         Icon::Drop => {
             c.path_stroke(|pb| {

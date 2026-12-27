@@ -104,8 +104,11 @@ pub fn palette(dark: bool) -> &'static Palette {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     General,
+    Look,
     Island,
     Music,
+    Clipboard,
+    Focus,
     Today,
     Todo,
     Phone,
@@ -114,7 +117,7 @@ pub enum Page {
     About,
 }
 
-pub const PAGES: [Page; 9] = [Page::General, Page::Island, Page::Music, Page::Today, Page::Todo, Page::Phone, Page::Agent, Page::Voice, Page::About];
+pub const PAGES: [Page; 12] = [Page::General, Page::Look, Page::Island, Page::Music, Page::Clipboard, Page::Focus, Page::Today, Page::Todo, Page::Phone, Page::Agent, Page::Voice, Page::About];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum WinAction {
@@ -124,8 +127,8 @@ pub enum WinAction {
     Do(Action),
     Monitor(String),
     Theme(&'static str),
-    Focus(u32),
-    Break(u32),
+    Ink(&'static str),
+    Size(u32),
     Alert(u8),
     VoiceModel(String),
     VoiceLanguage(String),
@@ -179,6 +182,8 @@ pub struct WinState {
     pub voice_said: Option<String>,
     /// Another program already owns the voice typing shortcut.
     pub voice_key_taken: bool,
+    /// Another program already owns Alt+Shift+V.
+    pub clip_key_taken: bool,
     pub mic: String,
     pub update: Option<String>,
     /// The last update check found nothing newer.
@@ -217,6 +222,7 @@ impl Default for WinState {
             voice: Voice::Idle,
             voice_said: None,
             voice_key_taken: false,
+            clip_key_taken: false,
             mic: String::new(),
             update: None,
             checked: false,
@@ -249,6 +255,8 @@ enum Ctl {
     Flip(bool, WinAction),
     /// Width, then label, chosen, action.
     Pick(f32, Vec<(String, bool, WinAction)>),
+    /// A number with less and more.
+    Step(String, WinAction, WinAction),
     /// Label, primary, action.
     Button(String, bool, WinAction),
     /// A state that cannot be pressed.
@@ -404,6 +412,7 @@ impl Ui<'_, '_> {
                 let cw = match &r.ctl {
                     Ctl::Switch(..) | Ctl::Flip(..) => 40.0,
                     Ctl::Pick(w, _) => *w,
+                    Ctl::Step(..) => 156.0,
                     Ctl::Button(t, ..) => (self.c.measure(t, 12.5, Weight::Semibold) + 32.0).max(96.0),
                     Ctl::Label(t) => self.c.measure(t, 12.0, Weight::Semibold),
                 };
@@ -450,6 +459,18 @@ impl Ui<'_, '_> {
                     self.hit(x, ry, w, h, a);
                 }
                 Ctl::Pick(pw, items) => self.segmented(cx, cy - 16.0, pw, &items),
+                Ctl::Step(value, less, more) => {
+                    self.c.rect(cx, cy - 16.0, cw, 32.0, 10.0, p.trough);
+                    for (bx, icon, a) in [(cx, Icon::Minus, less), (cx + cw - 34.0, Icon::Plus, more)] {
+                        let hov = self.hov(bx, cy - 16.0, 34.0, 32.0);
+                        if hov {
+                            self.c.rect(bx + 3.0, cy - 13.0, 28.0, 26.0, 8.0, p.thumb);
+                        }
+                        icons::draw(self.c, icon, bx + 17.0, cy, 12.0, if hov { p.ink } else { p.muted });
+                        self.hit(bx, cy - 16.0, 34.0, 32.0, a);
+                    }
+                    self.c.text(&value, cx + 34.0, cy, cw - 68.0, 13.0, Weight::Bold, p.ink, Align::Center);
+                }
                 Ctl::Button(label, primary, a) => self.button(cx, cy - 16.0, cw, 32.0, &label, if primary { Rank::Tinted } else { Rank::Quiet }, a),
                 Ctl::Label(t) => {
                     self.c.text(&t, cx, cy, cw + 2.0, 12.0, Weight::Semibold, p.faint, Align::Right);
@@ -475,7 +496,10 @@ pub fn render(cfg: &Settings, st: &WinState, text: &mut Text, scale: f32) -> (Pi
     let w = W - SIDE - 64.0;
     match st.page {
         Page::General => general(&mut ui, cfg, x, w),
-        Page::Island => island(&mut ui, cfg, st, x, w),
+        Page::Look => look(&mut ui, cfg, st, x, w),
+        Page::Clipboard => clipboard(&mut ui, cfg, st, x, w),
+        Page::Focus => focus(&mut ui, cfg, x, w),
+        Page::Island => island(&mut ui, cfg, x, w),
         Page::Music => music(&mut ui, cfg, x, w),
         Page::Today => today(&mut ui, cfg, st, x, w),
         Page::Todo => todo(&mut ui, cfg, st, x, w),
@@ -513,19 +537,22 @@ pub fn render(cfg: &Settings, st: &WinState, text: &mut Text, scale: f32) -> (Pi
 
 fn sidebar(ui: &mut Ui, cfg: &Settings, st: &WinState) {
     let (en, p) = (cfg.en(), ui.p);
-    let items: [(Page, Icon, &str); 9] = [
+    let items: [(Page, Icon, &str); 12] = [
         (Page::General, Icon::Gear, l(en, "General", "Umum")),
-        (Page::Island, Icon::Expand, "Island"),
+        (Page::Look, Icon::Palette, l(en, "Look", "Tampilan")),
+        (Page::Island, Icon::Bell, l(en, "What shows", "Yang tampil")),
         (Page::Music, Icon::Music, l(en, "Music", "Musik")),
+        (Page::Clipboard, Icon::Clip, "Clipboard"),
+        (Page::Focus, Icon::Timer, l(en, "Focus timer", "Timer fokus")),
         (Page::Today, Icon::Calendar, l(en, "Today", "Hari ini")),
         (Page::Todo, Icon::Check, l(en, "To-do", "Tugas")),
-        (Page::Phone, Icon::Phone, l(en, "Phone transfer", "Transfer HP")),
+        (Page::Phone, Icon::Phone, l(en, "Shelf and phone", "Rak dan HP")),
         (Page::Agent, Icon::Pulse, "AI Agent"),
         (Page::Voice, Icon::Mic, l(en, "Voice typing", "Ketik suara")),
         (Page::About, Icon::Sparkle, l(en, "About", "Tentang")),
     ];
     for (i, (page, icon, name)) in items.iter().enumerate() {
-        let y = 16.0 + i as f32 * 42.0;
+        let y = 14.0 + i as f32 * 41.0;
         let on = st.page == *page;
         let hov = ui.hov(12.0, y, SIDE - 24.0, 38.0);
         if on {
@@ -545,7 +572,7 @@ fn sidebar(ui: &mut Ui, cfg: &Settings, st: &WinState) {
 
 fn general(ui: &mut Ui, c: &Settings, x: f32, w: f32) {
     let en = c.en();
-    ui.heading(l(en, "General", "Umum"), l(en, "How Wisp looks, starts and talks to you.", "Tampilan Wisp, cara mulai, dan cara memberi kabar."), x);
+    ui.heading(l(en, "General", "Umum"), l(en, "Language, start and the closed island.", "Bahasa, cara mulai, dan island saat tertutup."), x);
     let theme = match c.theme.as_str() { "light" => "light", "dark" => "dark", _ => "auto" };
     let y = ui.group(x, TOP, w, vec![
         row(l(en, "Language", "Bahasa"), "", pick(200.0, &[(false, "Indonesia"), (true, "English")], en, |e| WinAction::Do(Action::Language(e)))),
@@ -553,19 +580,56 @@ fn general(ui: &mut Ui, c: &Settings, x: f32, w: f32) {
         toggle(l(en, "24-hour clock", "Jam 24 jam"), l(en, "Off shows 1:40 instead of 13:40", "Kalau mati, tampil 1:40 dan bukan 13:40"), c.clock_24h, Setting::Clock24),
         toggle(l(en, "Start with Windows", "Mulai bersama Windows"), l(en, "Starts quietly in the background after you sign in", "Mulai diam-diam di latar setelah kamu masuk"), c.autostart, Setting::Autostart),
     ]);
-    let y = ui.group(x, y + 12.0, w, vec![
-        toggle(l(en, "Banners", "Banner notifikasi"), l(en, "Short messages for files, agents, timers and low quota", "Pesan singkat untuk file, agent, timer, dan kuota menipis"), c.notifications, Setting::Notifications),
-        toggle(l(en, "Volume and battery", "Volume dan baterai"), l(en, "Shows volume, brightness, charging and device changes in the island", "Tampilkan volume, kecerahan, pengisian, dan ganti perangkat di island"), c.hud, Setting::Hud),
-    ]);
     ui.group(x, y + 12.0, w, vec![
-        row(l(en, "Focus length", "Lama fokus"), l(en, "Start it from the Focus tab in the island", "Mulai dari tab Fokus di island"), pick(240.0, &[(15, "15m"), (25, "25m"), (45, "45m"), (50, "50m")], c.focus_minutes, WinAction::Focus)),
-        row(l(en, "Break length", "Lama istirahat"), "", pick(240.0, &[(5, "5m"), (10, "10m"), (15, "15m"), (20, "20m")], c.break_minutes, WinAction::Break)),
+        toggle(l(en, "Date next to the clock", "Tanggal di samping jam"), l(en, "Short day and date in the idle island", "Hari dan tanggal singkat saat island diam"), c.clock_date, Setting::ClockDate),
+        toggle(l(en, "CPU and RAM next to the clock", "CPU dan RAM di samping jam"), l(en, "Live load of this PC, read every 2 seconds", "Beban PC saat ini, dibaca tiap 2 detik"), c.sys_pill, Setting::SysPill),
+        toggle(l(en, "Scroll on the island for volume", "Gulir di island untuk volume"), l(en, "While it is closed, the mouse wheel makes the sound louder or softer", "Saat island tertutup, roda mouse membesarkan atau mengecilkan suara"), c.wheel_volume, Setting::WheelVolume),
+        toggle(l(en, "Less motion", "Kurangi animasi"), l(en, "The island changes shape almost at once", "Island berubah bentuk hampir seketika"), c.reduce_motion, Setting::ReduceMotion),
     ]);
 }
 
-fn island(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
+fn clipboard(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
     let (en, p) = (c.en(), ui.p);
-    ui.heading("Island", l(en, "Shape, place and what shows up.", "Bentuk, posisi, dan apa yang tampil."), x);
+    ui.heading("Clipboard", l(en, "Everything you copied lately, one shortcut away.", "Semua yang baru kamu salin, cukup satu pintasan."), x);
+    let keys = if st.clip_key_taken { l(en, "Another program uses this shortcut; open it from the island", "Pintasan ini dipakai program lain; buka dari island") } else { l(en, "Opens the history in any app. Enter or a click pastes", "Membuka riwayat di aplikasi mana pun. Enter atau klik untuk menempel") };
+    let y = ui.group(x, TOP, w, vec![
+        toggle(l(en, "Keep a history", "Simpan riwayat"), l(en, "The last 40 texts, links, pictures and files", "40 teks, tautan, gambar, dan file terakhir"), c.clipboard, Setting::Clipboard),
+        row(l(en, "Shortcut", "Pintasan"), keys, Ctl::Label("Alt+Shift+V".into())),
+        toggle(l(en, "Confirm each copy", "Tandai setiap salinan"), l(en, "A small bubble beside the island for a moment", "Gelembung kecil di samping island sebentar"), c.copy_bubble, Setting::CopyBubble),
+        row(l(en, "Clear the history", "Bersihkan riwayat"), l(en, "Pinned things stay", "Yang disematkan tetap ada"), Ctl::Button(l(en, "Clear", "Bersihkan").into(), false, WinAction::Do(Action::ClipClear))),
+    ]);
+    let mut y = y + 20.0;
+    for t in [
+        l(en, "The history lives in memory, only on this PC, and is gone after a restart. Pinned things stay, encrypted for your Windows account; pinned pictures are plain PNG files in Wisp's data folder.", "Riwayat hanya ada di memori PC ini dan hilang setelah restart. Yang disematkan tetap ada dan dienkripsi untuk akun Windows-mu; gambar yang disematkan berupa file PNG biasa di folder data Wisp."),
+        l(en, "Passwords copied from a password manager are left out when it marks them as secret, as most do.", "Kata sandi dari pengelola kata sandi tidak disimpan kalau ditandai rahasia, dan kebanyakan melakukannya."),
+        l(en, "Drag a row out of the island to drop it into an app.", "Seret satu baris keluar dari island untuk menaruhnya di aplikasi."),
+    ] {
+        ui.c.circle(x + 8.0, y + 9.5, 2.5, p.accent);
+        y = ui.paragraph(t, x + 22.0, y, w - 26.0, 12.5, p.muted) + 9.0;
+    }
+}
+
+fn focus(ui: &mut Ui, c: &Settings, x: f32, w: f32) {
+    let (en, p) = (c.en(), ui.p);
+    ui.heading(l(en, "Focus timer", "Timer fokus"), l(en, "Work in rounds with a break after each one.", "Kerja per ronde dengan istirahat di antaranya."), x);
+    let unit = l(en, "min", "mnt");
+    let set = |m: u32| WinAction::Do(Action::FocusMinutes(m));
+    let presets = [(15, "15"), (25, "25"), (45, "45"), (60, "60"), (90, "90")];
+    let y = ui.group(x, TOP, w, vec![
+        row(l(en, "Focus length", "Lama fokus"), l(en, "Any length from 1 to 180 minutes", "Durasi bebas dari 1 sampai 180 menit"), Ctl::Step(format!("{} {unit}", c.focus_minutes), WinAction::Do(Action::FocusStep(-1)), WinAction::Do(Action::FocusStep(1)))),
+        row(l(en, "Common lengths", "Durasi umum"), "", pick(290.0, &presets, c.focus_minutes, set)),
+        row(l(en, "Break length", "Lama istirahat"), "", Ctl::Step(format!("{} {unit}", c.break_minutes), WinAction::Do(Action::BreakStep(-1)), WinAction::Do(Action::BreakStep(1)))),
+    ]);
+    let y = ui.group(x, y + 12.0, w, vec![
+        toggle(l(en, "Continue by itself", "Lanjut otomatis"), l(en, "The break starts after the focus, the next round after the break", "Istirahat dimulai setelah fokus, ronde berikutnya setelah istirahat"), c.focus_auto, Setting::FocusAuto),
+        toggle(l(en, "Sound at the end", "Suara saat selesai"), l(en, "The message sound of Windows", "Suara pesan bawaan Windows"), c.focus_sound, Setting::FocusSound),
+    ]);
+    ui.paragraph(l(en, "In the island, scroll over the timer or type a number to set any length. While music plays, the timer waits in a bubble beside it and takes over for its last minute.", "Di island, gulir di atas timer atau ketik angka untuk mengatur durasi. Saat musik diputar, timer menunggu di gelembung sampingnya dan mengambil alih di menit terakhir."), x + 4.0, y + 18.0, w - 8.0, 12.0, p.muted);
+}
+
+fn look(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
+    let (en, p) = (c.en(), ui.p);
+    ui.heading(l(en, "Look", "Tampilan"), l(en, "Shape, colour, size and place of the island.", "Bentuk, warna, ukuran, dan posisi island."), x);
     // Shape choice as two little previews.
     let y = TOP - 4.0;
     let cw = (w - 12.0) / 2.0;
@@ -582,7 +646,7 @@ fn island(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
             ui.c.stroke_rect(cx, y, cw, ch, 14.0, if on { 2.0 } else { 1.0 }, if on { p.accent } else { p.faint });
         }
         ui.c.rect(cx + 12.0, y + 12.0, 96.0, ch - 24.0, 9.0, if st.dark { (92, 100, 112, 255) } else { p.trough });
-        let ink = (12, 13, 16, 255);
+        let ink = crate::theme::ink_of(&c.ink).pill;
         let (px, pw) = (cx + 32.0, 56.0);
         if *shape == Shape::Pill {
             ui.c.rect(px, y + 18.0, pw, 14.0, 7.0, ink);
@@ -600,6 +664,24 @@ fn island(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
         }
         ui.hit(cx, y, cw, ch, WinAction::Do(Action::Shape(*shape)));
     }
+    // The colour, each as a small island.
+    let cy = ui.section(l(en, "Colour", "Warna"), x, y + ch + 10.0);
+    let inks = &crate::theme::INKS;
+    let sw = (w - 7.0 * 8.0) / 8.0;
+    for (i, ink) in inks.iter().enumerate() {
+        let sx = x + i as f32 * (sw + 8.0);
+        let on = c.ink == ink.key;
+        let hov = ui.hov(sx, cy, sw, 72.0);
+        ui.card(sx, cy, sw, 72.0);
+        if on || hov {
+            ui.c.stroke_rect(sx, cy, sw, 72.0, 14.0, if on { 2.0 } else { 1.0 }, if on { p.accent } else { p.faint });
+        }
+        ui.c.rect(sx + 10.0, cy + 12.0, sw - 20.0, 26.0, 11.0, ink.top);
+        ui.c.fade_rect(sx + 10.0, cy + 12.0, sw - 20.0, 26.0, 11.0, sx + 10.0, sx + sw - 10.0, &[(0.0, ink.top), (1.0, ink.bottom)]);
+        ui.c.stroke_rect(sx + 10.0, cy + 12.0, sw - 20.0, 26.0, 11.0, 1.0, (255, 255, 255, 30));
+        ui.c.text(if en { ink.en } else { ink.id }, sx + 2.0, cy + 54.0, sw - 4.0, 11.5, if on { Weight::Semibold } else { Weight::Medium }, if on { p.ink } else { p.muted }, Align::Center);
+        ui.hit(sx, cy, sw, 72.0, WinAction::Ink(ink.key));
+    }
     let mut screens = vec![
         (l(en, "Main", "Utama").to_string(), c.monitor == "primary", WinAction::Monitor("primary".into())),
         (l(en, "Follow cursor", "Ikuti kursor").to_string(), c.monitor == "cursor", WinAction::Monitor("cursor".into())),
@@ -609,17 +691,30 @@ fn island(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
             screens.push((n.to_string(), c.monitor == n.to_string(), WinAction::Monitor(n.to_string())));
         }
     }
-    let sw = 200.0 + (screens.len() as f32 - 2.0) * 34.0;
-    ui.group(x, y + ch + 12.0, w, vec![
-        row(l(en, "Screen", "Layar"), l(en, "Where the island lives", "Tempat island tampil"), Ctl::Pick(sw, screens)),
-        toggle(l(en, "Date next to the clock", "Tanggal di samping jam"), l(en, "Short day and date in the idle island", "Hari dan tanggal singkat saat island diam"), c.clock_date, Setting::ClockDate),
-        toggle(l(en, "CPU and RAM next to the clock", "CPU dan RAM di samping jam"), l(en, "Live load of this PC, read every 2 seconds", "Beban PC saat ini, dibaca tiap 2 detik"), c.sys_pill, Setting::SysPill),
-        toggle(l(en, "Show downloads", "Tampilkan unduhan"), l(en, "Size and speed while a browser downloads, then a message to open the file", "Ukuran dan kecepatan saat browser mengunduh, lalu kabar untuk membuka filenya"), c.downloads, Setting::Downloads),
-        toggle(l(en, "Mic and camera dots", "Titik mikrofon dan kamera"), l(en, "A small dot while an app uses the microphone or camera", "Titik kecil saat aplikasi memakai mikrofon atau kamera"), c.privacy_dots, Setting::PrivacyDots),
+    let sw_screens = 200.0 + (screens.len() as f32 - 2.0) * 34.0;
+    ui.group(x, cy + 86.0, w, vec![
+        row(l(en, "Size", "Ukuran"), l(en, "On top of the scale of the screen", "Di atas skala layar"), pick(280.0, &[(90, "90%"), (100, "100%"), (115, "115%"), (130, "130%")], c.size, WinAction::Size)),
+        row(l(en, "Screen", "Layar"), l(en, "Where the island lives", "Tempat island tampil"), Ctl::Pick(sw_screens, screens)),
         toggle(l(en, "Slim when a window is maximized", "Ramping saat jendela penuh"), l(en, "Shrinks to a thin line; double-click the island any time", "Mengecil jadi garis tipis; klik dua kali island kapan saja"), c.compact_when_maximized, Setting::Compact),
         toggle(l(en, "Hide in fullscreen", "Sembunyi di layar penuh"), l(en, "Steps aside for games and videos; timers keep running", "Minggir saat game dan video; timer tetap jalan"), c.hide_in_fullscreen, Setting::HideFullscreen),
-        toggle(l(en, "Less motion", "Kurangi animasi"), l(en, "The island changes shape almost at once", "Island berubah bentuk hampir seketika"), c.reduce_motion, Setting::ReduceMotion),
     ]);
+}
+
+/// What may appear on the closed island.
+fn island(ui: &mut Ui, c: &Settings, x: f32, w: f32) {
+    let (en, p) = (c.en(), ui.p);
+    ui.heading(l(en, "What shows", "Yang tampil"), l(en, "What the closed island tells you about.", "Apa saja yang dikabarkan island saat tertutup."), x);
+    let y = ui.group(x, TOP, w, vec![
+        toggle(l(en, "Messages from Wisp", "Pesan dari Wisp"), l(en, "Files, agents, reminders and low quota", "File, agent, pengingat, dan kuota menipis"), c.notifications, Setting::Notifications),
+        toggle(l(en, "Banners of other apps", "Notifikasi aplikasi lain"), l(en, "Mirrors Windows notifications in the island and its inbox. Read only on this PC", "Menampilkan notifikasi Windows di island dan kotak masuknya. Hanya dibaca di PC ini"), c.app_banners, Setting::AppBanners),
+    ]);
+    let y = ui.group(x, y + 12.0, w, vec![
+        toggle(l(en, "Volume and battery", "Volume dan baterai"), l(en, "Shows volume, brightness, charging and device changes", "Tampilkan volume, kecerahan, pengisian, dan ganti perangkat"), c.hud, Setting::Hud),
+        toggle(l(en, "Downloads", "Unduhan"), l(en, "Size and speed while a browser downloads, then a message to open the file", "Ukuran dan kecepatan saat browser mengunduh, lalu kabar untuk membuka filenya"), c.downloads, Setting::Downloads),
+        toggle(l(en, "Mic and camera dots", "Titik mikrofon dan kamera"), l(en, "A small dot while an app uses the microphone or camera", "Titik kecil saat aplikasi memakai mikrofon atau kamera"), c.privacy_dots, Setting::PrivacyDots),
+        toggle(l(en, "Working agents", "Agent yang sedang bekerja"), l(en, "A small bubble while Claude Code or Codex works", "Gelembung kecil saat Claude Code atau Codex bekerja"), c.agent_bubble, Setting::AgentBubble),
+    ]);
+    ui.paragraph(l(en, "When several things go on, one leads and up to two wait in bubbles beside the island. Playing music leads for its lyrics, then the focus timer, progress and downloads. Anything new shows itself first for a few seconds.", "Kalau ada beberapa hal sekaligus, satu memimpin dan paling banyak dua menunggu di gelembung samping. Musik yang diputar memimpin karena liriknya, lalu timer fokus, progres, dan unduhan. Yang baru dimulai tampil dulu beberapa detik."), x + 4.0, y + 18.0, w - 8.0, 12.0, p.muted);
 }
 
 fn music(ui: &mut Ui, c: &Settings, x: f32, w: f32) {
@@ -639,13 +734,13 @@ fn music(ui: &mut Ui, c: &Settings, x: f32, w: f32) {
 
 fn phone(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
     let (en, p) = (c.en(), ui.p);
-    ui.heading(l(en, "Phone transfer", "Transfer HP"), l(en, "Files and notes between this PC and your phone, without cloud.", "File dan catatan antara PC dan HP, tanpa cloud."), x);
+    ui.heading(l(en, "Shelf and phone", "Rak dan HP"), l(en, "Drag files onto the island to keep them at hand, or send them to your phone.", "Seret file ke island supaya selalu siap, atau kirim ke HP."), x);
     let sub = if st.transfer_on { st.transfer_url.as_str() } else { l(en, "Turn it on, then scan the code in the island with your phone", "Aktifkan, lalu pindai kode di island dengan HP") };
     let mut r = row(if st.transfer_on { l(en, "Transfer is on", "Transfer aktif") } else { l(en, "Transfer is off", "Transfer mati") }, sub, Ctl::Button(if st.transfer_on { l(en, "Turn off", "Matikan") } else { l(en, "Turn on", "Aktifkan") }.into(), !st.transfer_on, WinAction::TransferToggle));
     r.dot = Some(if st.transfer_on { p.accent } else { p.off });
     let mut rows = vec![r];
     if st.transfer_on {
-        rows.push(row(l(en, "Show the code", "Tampilkan kode"), l(en, "Opens the island on the Phone tab", "Membuka island di tab HP"), Ctl::Button(l(en, "Open", "Buka").into(), true, WinAction::Do(Action::Tab(crate::island::model::Tab::Transfer)))));
+        rows.push(row(l(en, "Show the code", "Tampilkan kode"), l(en, "Opens the shelf in the island", "Membuka rak di island"), Ctl::Button(l(en, "Open", "Buka").into(), true, WinAction::Do(Action::Tab(crate::island::model::Tab::Transfer)))));
     }
     let mut y = ui.group(x, TOP, w, rows) + 22.0;
     let tips = [
@@ -806,7 +901,8 @@ fn today(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
     let (en, p) = (c.en(), ui.p);
     ui.heading(l(en, "Today", "Hari ini"), l(en, "Sunrise and sunset, a world clock, weather and gentle breaks.", "Matahari terbit dan terbenam, jam dunia, cuaca, dan pengingat istirahat."), x);
     let y = ui.group(x, TOP, w, vec![
-        toggle(l(en, "Weather", "Cuaca"), l(en, "Temperature for your city from Open-Meteo, every 30 minutes", "Suhu kotamu dari Open-Meteo, tiap 30 menit"), c.weather, Setting::Weather),
+        toggle(l(en, "Weather", "Cuaca"), l(en, "Forecast for your city from Open-Meteo, every 30 minutes", "Prakiraan kotamu dari Open-Meteo, tiap 30 menit"), c.weather, Setting::Weather),
+        toggle(l(en, "Air quality", "Kualitas udara"), l(en, "The US air quality index on the Weather page", "Indeks kualitas udara AS di halaman Cuaca"), c.air_quality, Setting::AirQuality),
     ]);
     let cy = y + 14.0;
     let modes = [(false, l(en, "Your city", "Kotamu")), (true, l(en, "World clock (up to 3)", "Jam dunia (maks. 3)"))];

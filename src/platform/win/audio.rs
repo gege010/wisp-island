@@ -118,6 +118,23 @@ impl Audio {
         self.shared.volume.lock().ok()?.take()
     }
 
+    /// Level (0 to 100) and mute of the current output.
+    pub fn volume(&self) -> Option<(u8, bool)> {
+        let ep = self.endpoint.as_ref()?;
+        unsafe { Some(((ep.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as u8, ep.GetMute().ok()?.as_bool())) }
+    }
+
+    /// Sets the level, 0 to 1, and unmutes when it is not zero.
+    pub fn set_volume(&self, to: f32) {
+        let Some(ep) = self.endpoint.as_ref() else { return };
+        unsafe {
+            let _ = ep.SetMasterVolumeLevelScalar(to.clamp(0.0, 1.0), std::ptr::null());
+            if to > 0.0 && ep.GetMute().is_ok_and(|m| m.as_bool()) {
+                let _ = ep.SetMute(BOOL::from(false), std::ptr::null());
+            }
+        }
+    }
+
     pub fn outputs(&self) -> Vec<AudioOut> {
         let mut out = Vec::new();
         unsafe {
