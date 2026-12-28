@@ -157,7 +157,7 @@ Measured with 0.6.0 on a Windows 11 laptop with a 165 Hz screen. The same script
 |---|---|
 | Private memory, resting or playing music | 5 to 6 MB |
 | Private memory, panel open | 6 to 8 MB |
-| Time to draw a panel frame | about 2 to 5 ms |
+| Time to draw a panel frame | about 3 to 6 ms |
 | Program size | 3 MB |
 
 - **It sleeps.** At rest Wisp draws nothing until something changes, and it frees the panel's buffers when it closes.
