@@ -27,6 +27,8 @@ pub struct Snapshot {
     pub position: f64,
     pub duration: f64,
     pub can_seek: bool,
+    /// How fast it plays; 1 is normal.
+    pub rate: f64,
     pub track_changed: bool,
     /// Players Windows knows of.
     pub players: usize,
@@ -110,6 +112,19 @@ mod tests {
         for (id, name) in [("Spotify.exe", "Spotify"), ("com.hkamori.liner", "Liner"), ("Helium.HDHKEWI5AQCNW", "Helium"), ("foobar2000.exe", "Foobar2000"), ("Maker.App_x1!Player", "Player")] {
             assert_eq!(super::app_name(id), name);
         }
+    }
+
+    #[test]
+    fn a_pause_does_not_count() {
+        let s = |sec: f64| (sec * super::TICKS) as i64;
+        let mut a = super::Ahead::default();
+        assert_eq!(a.seconds(s(10.0), s(14.0), true, 1.5), 6.0, "faster playing goes further");
+        assert_eq!(a.seconds(s(15.0), s(16.0), false, 1.0), 0.0);
+        // Plays again after a minute, still with the old report.
+        assert_eq!(a.seconds(s(15.0), s(75.0), true, 1.0), 0.0);
+        assert_eq!(a.seconds(s(15.0), s(77.0), true, 1.0), 2.0);
+        // A new report counts from its own time.
+        assert_eq!(a.seconds(s(78.0), s(79.0), true, 1.0), 1.0);
     }
 }
 
@@ -245,6 +260,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, out: Arc<Mutex<Outbox>>, hwnd: usi
     }));
     let mut watched: Option<(Session, String)> = None;
     let mut last_key = String::new();
+    let mut ahead = Ahead::default();
     let mut tokens = Vec::new();
     let mut hunt = CoverHunt::default();
     let mut chosen: Option<(String, Instant)> = None;
@@ -326,6 +342,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, out: Arc<Mutex<Outbox>>, hwnd: usi
                 }
             }
             watched = session.clone().map(|s| (s, id));
+            ahead = Ahead::default();
         }
         if let Some(s) = &session {
             let _ = match cmd {
@@ -337,7 +354,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, out: Arc<Mutex<Outbox>>, hwnd: usi
             };
         }
         let mut snap = match &session {
-            Some(s) => read(s, &mut last_key),
+            Some(s) => read(s, &mut last_key, &mut ahead),
             None => {
                 last_key.clear();
                 Snapshot { track_changed: true, ..Default::default() }
@@ -373,8 +390,42 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, out: Arc<Mutex<Outbox>>, hwnd: usi
     }
 }
 
-fn read(s: &Session, last_key: &mut String) -> Snapshot {
-    let mut out = Snapshot { available: true, ..Default::default() };
+/// How far a player has come since it last said where it is.
+///
+/// Players say so only now and then. One that was paused may start again
+/// without a new report: then only the time since the start counts, not the
+/// pause.
+#[derive(Default)]
+struct Ahead {
+    /// The report that was current while paused.
+    paused: Option<i64>,
+    resumed: i64,
+}
+
+impl Ahead {
+    /// All times in ticks; returns seconds of the song.
+    fn seconds(&mut self, updated: i64, now: i64, playing: bool, rate: f64) -> f64 {
+        if !playing {
+            self.paused = Some(updated);
+            self.resumed = 0;
+            return 0.0;
+        }
+        let mut from = updated;
+        if self.paused == Some(updated) {
+            if self.resumed == 0 {
+                self.resumed = now;
+            }
+            from = self.resumed;
+        } else {
+            self.paused = None;
+        }
+        let age = (now - from) as f64 / TICKS;
+        if (0.0..3600.0).contains(&age) { age * rate } else { 0.0 }
+    }
+}
+
+fn read(s: &Session, last_key: &mut String, ahead: &mut Ahead) -> Snapshot {
+    let mut out = Snapshot { available: true, rate: 1.0, ..Default::default() };
     out.app = s.SourceAppUserModelId().map(|h| app_name(&h.to_string_lossy())).unwrap_or_default();
     let props = s.TryGetMediaPropertiesAsync().and_then(|op| op.get()).ok();
     if let Some(p) = &props {
@@ -384,6 +435,8 @@ fn read(s: &Session, last_key: &mut String) -> Snapshot {
     }
     if let Ok(info) = s.GetPlaybackInfo() {
         out.playing = info.PlaybackStatus().map(|st| st == Status::Playing).unwrap_or(false);
+        // Some players leave it empty or at 0 while they play.
+        out.rate = info.PlaybackRate().and_then(|r| r.Value()).ok().filter(|r| (0.1..=8.0).contains(r)).unwrap_or(1.0);
         out.can_seek = info.Controls().and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false);
     }
     if let Ok(t) = s.GetTimelineProperties() {
@@ -393,13 +446,8 @@ fn read(s: &Session, last_key: &mut String) -> Snapshot {
         out.duration = (end - start).max(0.0);
         out.position = (pos - start).max(0.0);
         // Players update the timeline only now and then; move it forward to now.
-        if out.playing {
-            if let Ok(updated) = t.LastUpdatedTime() {
-                let age = (unix_ticks_now() - updated.UniversalTime) as f64 / TICKS;
-                if (0.0..3600.0).contains(&age) {
-                    out.position += age;
-                }
-            }
+        if let Ok(updated) = t.LastUpdatedTime() {
+            out.position += ahead.seconds(updated.UniversalTime, unix_ticks_now(), out.playing, out.rate);
         }
         if out.duration > 0.0 {
             out.position = out.position.min(out.duration);

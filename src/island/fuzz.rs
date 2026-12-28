@@ -71,7 +71,7 @@ fn random_life() {
 }
 
 fn shake(m: &mut Island, d: &mut Dice) {
-    match d.roll(20) {
+    match d.roll(22) {
         0 => {
             m.media.available = d.coin();
             m.media.playing = d.coin();
@@ -86,7 +86,8 @@ fn shake(m: &mut Island, d: &mut Dice) {
             m.lyrics.translated = (0..d.roll(5)).map(|_| d.word()).collect();
             m.cfg.translate = d.coin();
         }
-        2 => m.show_hud(match d.roll(4) {
+        2 => m.show_hud(match d.roll(5) {
+            4 => Hud::Brightness { pct: d.roll(256) as u8 },
             0 => Hud::Volume { pct: d.roll(256) as u8, muted: d.coin() },
             1 => Hud::Battery { pct: d.roll(256) as u8, charging: d.coin() },
             2 => Hud::Device { name: d.word(), kind: DeviceKind::Bluetooth, battery: Some(9) },
@@ -167,6 +168,22 @@ fn shake(m: &mut Island, d: &mut Dice) {
             m.cfg.ink = crate::theme::INKS[d.roll(crate::theme::INKS.len())].key.into();
             m.agents = (0..d.roll(3)).map(|i| crate::live::Session { slot: i, id: d.word(), name: d.word(), busy: d.coin(), since: 0 }).collect();
             m.app_banner(&d.word(), &d.word(), &d.word(), None);
+        }
+        19 => {
+            m.on_alarms = d.coin();
+            m.wall = 7 * 1440 + d.roll(20_000) as i64;
+            m.alarms = (0..d.roll(9) as u64).map(|id| crate::day::Alarm { id, at: d.roll(1440) as i32, label: d.word(), days: d.roll(128) as u8, on: d.coin() }).collect();
+            for _ in 0..d.roll(9) {
+                m.type_alarm(['1', '7', '9', 'é', '東', ' ', '\u{8}'][d.roll(7)]);
+            }
+            let to = m.wall + d.roll(9000) as i64 - 100;
+            m.clock_minute(to);
+        }
+        20 => {
+            m.on_alarms = true;
+            m.tab = Tab::Focus;
+            m.expanded = true;
+            m.media.set_rate(0.25 + d.unit() as f64 * 2.0, m.now);
         }
         14 => {
             m.focus_at = Some(d.roll(60));

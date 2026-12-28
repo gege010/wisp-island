@@ -22,8 +22,23 @@ pub struct Candidate {
     pub album: String,
     pub duration: f64,
     pub lrc: String,
+    /// The person chose this version of the song.
+    #[serde(default)]
+    pub picked: bool,
     #[serde(skip)]
     pub score: f64,
+}
+
+/// Lyrics written for a recording this much longer or shorter (in seconds)
+/// still belong to what is playing.
+pub const SAME_LENGTH: f64 = 6.0;
+
+impl Candidate {
+    /// Whether its times can be right for a recording of this length. An
+    /// album version runs away from a music video with a long intro.
+    pub fn fits(&self, duration: f64) -> bool {
+        self.picked || duration <= 0.0 || self.duration <= 0.0 || (self.duration - duration).abs() <= SAME_LENGTH
+    }
 }
 
 /// Parses LRC text. Lines without timestamps are ignored; one text line may
@@ -75,29 +90,73 @@ pub fn is_instrumental(text: &str) -> bool {
     t.is_empty() || t.chars().all(|c| matches!(c, '♪' | '♫' | '♬' | '…' | '.' | '-' | '*' | ' '))
 }
 
+/// Words that say how a song was published, not what it is called.
+const NOISE: [&str; 18] = ["official", "lyric", "lirik", "audio", "video", "klip", "visualizer", "visualiser", "mv", "m/v", "remaster", "live", "hd", "4k", "explicit", "terjemahan", "sub indo", "performance"];
+
 /// Strips decorations that make lyric searches miss.
 pub fn clean_title(title: &str) -> String {
     let mut t = title.to_string();
-    for (open, close) in [('(', ')'), ('[', ']')] {
-        while let (Some(a), Some(b)) = (t.find(open), t.find(close)) {
-            if b <= a {
-                break;
-            }
-            let inner = t[a + 1..b].to_ascii_lowercase();
-            let noise = ["official", "lyric", "audio", "video", "visualizer", "mv", "m/v", "remaster", "live", "hd", "4k", "explicit"];
-            if noise.iter().any(|n| inner.contains(n)) {
-                t.replace_range(a..=b, "");
+    for (open, close) in [('(', ')'), ('[', ']'), ('【', '】')] {
+        let mut from = 0;
+        while let Some(a) = t[from..].find(open).map(|i| i + from) {
+            let Some(b) = t[a..].find(close).map(|i| i + a) else { break };
+            let inner = t[a + open.len_utf8()..b].to_lowercase();
+            if NOISE.iter().any(|n| inner.contains(n)) {
+                t.replace_range(a..b + close.len_utf8(), "");
+                from = a;
             } else {
-                break;
+                from = b + close.len_utf8();
             }
         }
     }
+    // ASCII only, so that positions stay the same.
     for cut in [" | ", " feat.", " ft.", " (feat", " (ft"] {
         if let Some(i) = t.to_ascii_lowercase().find(cut) {
             t.truncate(i);
         }
     }
+    // "Harbor - Low Tide Official Music Video" without brackets.
+    for end in ["official music video", "official lyric video", "official lyrics video", "official video", "official audio", "official mv", "music video", "lyric video", "lyrics", "lirik"] {
+        let lower = t.trim_end().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_suffix(end).filter(|r| r.trim_end_matches([' ', '-']).len() > 2 && r.ends_with([' ', '-'])) {
+            t.truncate(rest.trim_end_matches([' ', '-']).len());
+            break;
+        }
+    }
     t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What the song and its artist may be called, the most likely first. A video
+/// is often named "Artist - Song", with the name of a channel as its artist.
+pub fn names(title: &str, artist: &str) -> Vec<(String, String)> {
+    let (t, a) = (clean_title(title), clean_artist(artist));
+    let mut out = Vec::new();
+    if let Some((l, r)) = [" - ", " – ", " — "].iter().find_map(|s| t.split_once(s)) {
+        let (l, r) = (l.trim().to_string(), r.trim().to_string());
+        let version = ["remaster", "version", "live", "acoustic", "edit", "mix", "from "].iter().any(|w| r.to_lowercase().contains(w));
+        if !l.is_empty() && !r.is_empty() {
+            if version {
+                out.push((l, a.clone()));
+            } else if alike(&norm(&r), &norm(&a)) {
+                out.push((l, clean_artist(&r)));
+            } else {
+                out.push((r.clone(), clean_artist(&l)));
+                out.push((l, clean_artist(&r)));
+            }
+        }
+    }
+    // The names as they came: right for music apps, a last try for videos.
+    let plain = (t, a);
+    if !plain.0.is_empty() && !out.contains(&plain) {
+        let at = out.len().min(1);
+        out.insert(at, plain);
+    }
+    out
+}
+
+/// One name holds the other.
+fn alike(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && (a.contains(b) || b.contains(a))
 }
 
 pub fn clean_artist(artist: &str) -> String {
@@ -118,27 +177,27 @@ pub fn same_song(track: &str, by: &str, title: &str, artist: &str) -> bool {
     !ct.is_empty() && !wt.is_empty() && !ca.is_empty() && !wa.is_empty() && (ct == wt || wt.contains(&ct) && ct.len() >= 4) && (ca.contains(&wa) || wa.contains(&ca))
 }
 
-/// Higher is better. Synced lyrics, matching names and a close duration win.
+/// Higher is better. Synced lyrics, matching names and a close duration win;
+/// 0 means it is another song.
 pub fn score(c: &Candidate, title: &str, artist: &str, duration: f64) -> f64 {
-    let mut s = 0.0;
-    if c.lrc.contains('[') {
-        s += 40.0;
+    let (ct, ca) = (norm(&clean_title(&c.track)), norm(&c.artist));
+    let diff = if duration > 0.0 && c.duration > 0.0 { Some((c.duration - duration).abs()) } else { None };
+    let named = names(title, artist)
+        .iter()
+        .filter_map(|(t, a)| {
+            let (wt, wa) = (norm(t), norm(a));
+            let song = if ct == wt { 30.0 } else if alike(&ct, &wt) { 15.0 } else { return None };
+            let by = alike(&ca, &wa);
+            // Without the artist only the same length tells it is this song.
+            (by || wa.is_empty() || diff.is_some_and(|d| d <= 3.0)).then_some(song + if by { 20.0 } else { 0.0 })
+        })
+        .fold(0.0, f64::max);
+    if named == 0.0 {
+        return 0.0;
     }
-    let (ct, wt) = (norm(&c.track), norm(&clean_title(title)));
-    if !wt.is_empty() && ct == wt {
-        s += 30.0;
-    } else if !wt.is_empty() && (ct.contains(&wt) || wt.contains(&ct)) {
-        s += 15.0;
-    }
-    let (ca, wa) = (norm(&c.artist), norm(&clean_artist(artist)));
-    if !wa.is_empty() && (ca.contains(&wa) || wa.contains(&ca)) {
-        s += 20.0;
-    }
-    if duration > 0.0 && c.duration > 0.0 {
-        let diff = (c.duration - duration).abs();
-        s += (20.0 - diff * 2.0).max(-20.0);
-    }
-    s
+    // Times of another version are worse than a less exact name.
+    let length = diff.map_or(0.0, |d| (20.0 - d * 2.0).max(-60.0));
+    100.0 + named + length + if c.lrc.contains('[') { 40.0 } else { 0.0 } + if c.picked { 1000.0 } else { 0.0 }
 }
 
 pub fn percent_encode(s: &str) -> String {
@@ -170,41 +229,40 @@ fn candidates_from_json(v: &Value) -> Vec<Candidate> {
                 album: it.get("albumName").and_then(Value::as_str).unwrap_or("").into(),
                 duration: it.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
                 lrc,
-                score: 0.0,
+                ..Default::default()
             })
         })
-        .take(12)
+        .take(20)
         .collect()
 }
 
 /// Looks up synced lyrics for a song and returns candidates, best first.
 pub fn search(title: &str, artist: &str, album: &str, duration: f64) -> Vec<Candidate> {
-    let t = clean_title(title);
-    let a = clean_artist(artist);
-    if t.is_empty() {
-        return Vec::new();
-    }
-    let mut all = Vec::new();
-    if duration > 0.0 && !a.is_empty() {
-        let url = format!(
-            "https://lrclib.net/api/get?track_name={}&artist_name={}&album_name={}&duration={}",
-            percent_encode(&t), percent_encode(&a), percent_encode(album), duration.round() as u64
-        );
-        if let Ok(v) = crate::net::get_json(&url) {
-            all.extend(candidates_from_json(&v));
+    let guesses = names(title, artist);
+    let Some((t, a)) = guesses.first().cloned() else { return Vec::new() };
+    let mut all: Vec<Candidate> = Vec::new();
+    let good = |all: &[Candidate]| all.iter().any(|c| c.fits(duration) && score(c, title, artist, duration) >= 100.0);
+    let mut ask = |url: &str| {
+        if let Ok(v) = crate::net::get_json(url) {
+            all.extend(candidates_from_json(&v).into_iter().filter(|c| !parse_lrc(&c.lrc).is_empty()));
+        }
+        good(&all)
+    };
+    let mut found = false;
+    for (t, a) in &guesses {
+        let (t, a) = (percent_encode(t), percent_encode(a));
+        if duration > 0.0 && !a.is_empty() {
+            found |= ask(&format!("https://lrclib.net/api/get?track_name={t}&artist_name={a}&album_name={}&duration={}", percent_encode(album), duration.round() as u64));
+        }
+        found |= ask(&format!("https://lrclib.net/api/search?track_name={t}&artist_name={a}"));
+        if found {
+            break;
         }
     }
-    let url = format!("https://lrclib.net/api/search?track_name={}&artist_name={}", percent_encode(&t), percent_encode(&a));
-    if let Ok(v) = crate::net::get_json(&url) {
-        all.extend(candidates_from_json(&v));
+    if !found {
+        found = ask(&format!("https://lrclib.net/api/search?q={}", percent_encode(&format!("{t} {a}"))));
     }
-    if all.is_empty() {
-        let url = format!("https://lrclib.net/api/search?q={}", percent_encode(&format!("{t} {a}")));
-        if let Ok(v) = crate::net::get_json(&url) {
-            all.extend(candidates_from_json(&v));
-        }
-    }
-    if all.iter().all(|c| parse_lrc(&c.lrc).is_empty()) {
+    if !found {
         all.extend(netease(&t, &a));
     }
     rank(all, title, artist, duration)
@@ -238,7 +296,7 @@ fn netease_songs(v: &serde_json::Value) -> Vec<(u64, Candidate)> {
             let artist = s.get("artists").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.get("name")?.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
             let album = s.pointer("/album/name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
             let duration = s.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0) / 1000.0;
-            Some((id, Candidate { source: "NetEase".into(), track: name, artist, album, duration, lrc: String::new(), score: 0.0 }))
+            Some((id, Candidate { source: "NetEase".into(), track: name, artist, album, duration, ..Default::default() }))
         })
         .collect()
 }
@@ -247,6 +305,7 @@ pub fn rank(mut all: Vec<Candidate>, title: &str, artist: &str, duration: f64) -
     for c in &mut all {
         c.score = score(c, title, artist, duration);
     }
+    all.retain(|c| c.score > 0.0);
     all.sort_by(|a, b| b.score.total_cmp(&a.score));
     all.dedup_by(|a, b| a.lrc == b.lrc);
     all.truncate(6);
@@ -392,6 +451,39 @@ mod tests {
         let r = rank(vec![far, good.clone()], "Low Tide (Official Video)", "Wisp Band - Topic", 201.0);
         assert_eq!(r[0].lrc, good.lrc);
         assert_eq!(percent_encode("a b&ç"), "a%20b%26%C3%A7");
+        assert_eq!(clean_title("Low Tide (Acoustic) (Official Video)"), "Low Tide (Acoustic)");
+        assert_eq!(clean_title("Harbor - Low Tide Official Music Video"), "Harbor - Low Tide");
+        assert_eq!(clean_title("【MV】東京 (Live)"), "東京");
+        assert_eq!(clean_title("Lyrics"), "Lyrics");
+    }
+
+    #[test]
+    fn video_titles_are_understood() {
+        let first = |t: &str, a: &str| names(t, a).remove(0);
+        let own = |t: &str, a: &str| (t.to_string(), a.to_string());
+        assert_eq!(first("Harbor Lights - Low Tide (Official Video)", "Shore Records"), own("Low Tide", "Harbor Lights"));
+        assert_eq!(first("Low Tide - Harbor Lights", "Harbor Lights"), own("Low Tide", "Harbor Lights"));
+        assert_eq!(first("Low Tide - Remastered 2011", "Harbor Lights"), own("Low Tide", "Harbor Lights"));
+        assert_eq!(first("Low Tide", "Harbor Lights - Topic"), own("Low Tide", "Harbor Lights"));
+        assert!(names("", "x").is_empty());
+    }
+
+    /// The version with the length of the video wins, and one that cannot be
+    /// in time says so.
+    #[test]
+    fn length_decides() {
+        let c = |duration, lrc: &str, artist: &str| Candidate { track: "Low Tide".into(), artist: artist.into(), duration, lrc: lrc.into(), ..Default::default() };
+        let all = vec![c(200.0, "[00:01.00]album", "Harbor Lights"), c(231.0, "[00:32.00]video", "Harbor Lights"), c(231.0, "[00:01.00]other", "Someone")];
+        let r = rank(all.clone(), "Harbor Lights - Low Tide (Official Video)", "Shore Records", 230.0);
+        assert!(r[0].lrc.ends_with("video") && r[0].fits(230.0));
+        let r = rank(all.clone(), "Low Tide", "Harbor Lights", 200.0);
+        assert!(r[0].lrc.ends_with("album"));
+        assert_eq!(r.len(), 2, "another artist with another length is another song");
+        assert!(!r[0].fits(230.0) && r[0].fits(0.0));
+        let mut all = all;
+        all[0].picked = true;
+        let r = rank(all, "Low Tide", "Harbor Lights", 230.0);
+        assert!(r[0].picked && r[0].fits(230.0), "the person's choice stays");
     }
 
     #[test]
@@ -410,5 +502,24 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(r#"{"result":{"songs":[{"id":7,"name":"Low Tide","artists":[{"name":"Harbor"},{"name":"Lights"}],"album":{"name":"Shore"},"duration":201000}]}}"#).unwrap();
         let s = netease_songs(&v);
         assert_eq!((s[0].0, s[0].1.artist.as_str(), s[0].1.duration), (7, "Harbor, Lights", 201.0));
+    }
+
+    /// Asks the real servers: `cargo test real_videos -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn real_videos() {
+        for (title, by, len) in [
+            ("Coldplay - Yellow (Official Video)", "Coldplay", 272.0),
+            ("Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen Official", 359.0),
+            ("a-ha - Take On Me (Official Video) [4K]", "a-ha", 243.0),
+            ("Tulus - Hati-Hati di Jalan (Official Lyric Video)", "Musik Tulus", 243.0),
+            ("Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)", "Rick Astley", 213.0),
+            ("Yellow", "Coldplay - Topic", 267.0),
+            ("Michael Jackson - Thriller (Official 4K Video)", "michaeljacksonVEVO", 822.0),
+        ] {
+            let r = search(title, by, "", len);
+            let c = r.first().cloned().unwrap_or_default();
+            println!("{title} | {len} -> {} - {} | {} {} fits {} of {}", c.artist, c.track, c.duration, c.source, r.first().is_some_and(|c| c.fits(len)), r.len());
+        }
     }
 }

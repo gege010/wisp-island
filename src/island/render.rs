@@ -407,8 +407,37 @@ fn draw_compact(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: 
             }
         }
         Compact::Voice => draw_voice(ui, m, x, y, w, h, alpha),
+        Compact::Alarm => draw_alarm(ui, m, x, y, w, h, alpha),
         Compact::Tour => draw_tour(ui, m, x, y, w, h, alpha),
     }
+}
+
+/// A ringing alarm: what it is for, and the two answers.
+fn draw_alarm(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let Some(r) = &m.ringing else { return };
+    let en = m.en();
+    let a = |col: Color| with_alpha(col, alpha);
+    let cy = y + h / 2.0;
+    let t = (m.now - r.since) as f32;
+    // Rings spread from the bell, which swings with them.
+    let bx = x + 46.0;
+    if !m.cfg.reduce_motion {
+        for k in 0..2 {
+            let p = (t * 0.7 + k as f32 * 0.5).fract();
+            ui.c.ring(bx, cy, 17.0 + p * 17.0, 1.6, a(with_alpha(AMBER, 0.5 * (1.0 - p))));
+        }
+    }
+    ui.c.circle(bx, cy, 20.0, a(with_alpha(AMBER, 0.2)));
+    let swing = if m.cfg.reduce_motion { 0.0 } else { (t * 16.0).sin() * 1.8 };
+    icons::draw(ui.c, Icon::Bell, bx + swing, cy, 20.0, a(AMBER));
+    ui.c.text_ex(&crate::day::hhmm(r.at), x + 88.0, cy - 9.0, 110.0, 27.0, Weight::Heavy, -0.02, a(TEXT), Align::Left, None);
+    // An alarm nobody can hear should say so.
+    let silent = m.volume.is_some_and(|(p, muted)| muted || p == 0);
+    let sub = if silent { l(en, "The sound is off", "Suara PC mati") } else if r.label.is_empty() { "Alarm" } else { &r.label };
+    ui.c.text(sub, x + 88.0, cy + 15.0, w - 310.0, 12.5, Weight::Semibold, a(if silent { RED } else { TEXT_2 }), Align::Left);
+    let snooze = format!("{} {} {}", l(en, "Snooze", "Tunda"), m.cfg.snooze_minutes, l(en, "min", "mnt"));
+    ui.button(x + w - 218.0, cy - 20.0, 106.0, 40.0, &snooze, Style::Quiet, Action::AlarmSnooze);
+    ui.button(x + w - 104.0, cy - 20.0, 86.0, 40.0, l(en, "Stop", "Matikan"), Style::Primary, Action::AlarmStop);
 }
 
 fn draw_voice(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
@@ -496,6 +525,22 @@ fn draw_hud(ui: &mut Ui, m: &Island, hud: &Hud, x: f32, y: f32, w: f32, h: f32, 
     let en = m.en();
     let a = |col: Color| with_alpha(col, alpha);
     let cy = y + h / 2.0;
+    // The battery is not a level the person sets: it gets words and its own
+    // symbol, so nobody takes it for the brightness.
+    if let Hud::Battery { pct, charging } = hud {
+        let col = if *pct <= 20 && !charging { RED } else { (110, 226, 140, 255) };
+        let (bx, by, bw, bh) = (x + 16.0, cy - 7.0, 26.0, 14.0);
+        ui.c.stroke_rect(bx, by, bw, bh, 4.5, 1.4, a((255, 255, 255, 120)));
+        ui.c.rect(bx + bw + 1.6, cy - 2.6, 2.2, 5.2, 1.1, a((255, 255, 255, 120)));
+        ui.c.rect(bx + 2.6, by + 2.6, ((bw - 5.2) * (*pct).min(100) as f32 / 100.0).max(3.0), bh - 5.2, 2.4, a(col));
+        if *charging {
+            icons::draw(ui.c, Icon::Bolt, bx + bw / 2.0, cy, 11.0, a((8, 20, 12, 255)));
+        }
+        let word = if *charging { l(en, "Charger connected", "Charger tersambung") } else { l(en, "On battery", "Memakai baterai") };
+        ui.c.text(word, x + 56.0, cy, w - 116.0, 13.0, Weight::Semibold, a(TEXT), Align::Left);
+        ui.c.text(&format!("{pct}%"), x + w - 62.0, cy, 48.0, 13.0, Weight::Bold, a(col), Align::Right);
+        return;
+    }
     let (icon, col, frac, label): (Icon, Color, Option<f32>, String) = match hud {
         Hud::Volume { pct, muted } => (
             if *muted || *pct == 0 { Icon::VolumeOff } else { Icon::Volume },
@@ -504,12 +549,7 @@ fn draw_hud(ui: &mut Ui, m: &Island, hud: &Hud, x: f32, y: f32, w: f32, h: f32, 
             if *muted { l(en, "Muted", "Bisu").into() } else { format!("{pct}") },
         ),
         Hud::Brightness { pct } => (Icon::Sun, AMBER, Some(*pct as f32 / 100.0), format!("{pct}")),
-        Hud::Battery { pct, charging } => (
-            if *charging { Icon::Bolt } else { Icon::Power },
-            if *pct <= 20 && !charging { RED } else { (110, 226, 140, 255) },
-            Some(*pct as f32 / 100.0),
-            format!("{pct}%"),
-        ),
+        Hud::Battery { .. } => return,
         Hud::Mic { muted } => (
             if *muted { Icon::MicOff } else { Icon::Mic },
             if *muted { RED } else { MINT },

@@ -85,7 +85,7 @@ fn hint(a: &Action, m: &Island) -> Option<&'static str> {
         Action::Tab(Tab::Inbox) => l(en, "Inbox", "Kotak masuk"),
         Action::Tab(Tab::Transfer) => l(en, "Shelf and phone", "Rak dan HP"),
         Action::Tab(Tab::Clip) => l(en, "Clipboard (Alt+Shift+V)", "Clipboard (Alt+Shift+V)"),
-        Action::Tab(Tab::Focus) => l(en, "Focus timer", "Timer fokus"),
+        Action::Tab(Tab::Focus) => l(en, "Timer and alarm", "Timer dan alarm"),
         Action::Tab(Tab::Agent) => "Agent Pulse",
         Action::Tab(Tab::Controls) => l(en, "System", "Sistem"),
         Action::Tab(Tab::Settings) => l(en, "Settings", "Pengaturan"),
@@ -96,11 +96,14 @@ fn hint(a: &Action, m: &Island) -> Option<&'static str> {
         Action::PlayPause => l(en, "Play (Space)", "Putar (Spasi)"),
         Action::OffsetLyrics(d) if *d < 0.0 => l(en, "Lyrics later", "Lirik lebih lambat"),
         Action::OffsetLyrics(_) => l(en, "Lyrics earlier", "Lirik lebih cepat"),
+        Action::LyricHere(_) => l(en, "Click while this line is sung", "Klik saat baris ini dinyanyikan"),
         Action::ToggleTranslate if m.cfg.translate => l(en, "Hide translation", "Sembunyikan terjemahan"),
         Action::ToggleTranslate => l(en, "Translate lyrics", "Terjemahkan lirik"),
         Action::NextCandidate => l(en, "Try other lyrics", "Coba lirik lain"),
         Action::WaterAdd => l(en, "Add a glass", "Tambah segelas"),
-        Action::CityNext => l(en, "Next city", "Kota berikutnya"),
+        Action::CityStep(d) if *d < 0 => l(en, "Previous city", "Kota sebelumnya"),
+        Action::CityStep(_) => l(en, "Next city", "Kota berikutnya"),
+        Action::AlarmDelete(_) => l(en, "Delete", "Hapus"),
         Action::TransferOpenFile(id) if m.transfer.items.iter().any(|i| i.id == *id && i.note) => l(en, "Copy the note", "Salin catatan"),
         Action::TransferOpenFile(_) => l(en, "Show in folder", "Tampilkan di folder"),
         Action::TransferRemove(id) if m.transfer.items.iter().any(|i| i.id == *id && i.from_phone && !i.note) => l(en, "Move to Recycle Bin", "Pindahkan ke Recycle Bin"),
@@ -198,7 +201,8 @@ fn music(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     wisp_dots(ui.c, tx + tw + 20.0, ay + 85.0, m.eq_phase, m.media.playing, a(acc), 1.0);
 
     // Lyrics: previous, current and next line.
-    let ly = y + 158.0;
+    let apart = !m.lyrics.lines.is_empty() && m.cfg.lyrics && !m.lyrics_fit();
+    let ly = y + if apart { 165.0 } else { 158.0 };
     let cur = m.current_lyric();
     if m.cfg.lyrics && !m.lyrics.lines.is_empty() {
         let lines = &m.lyrics.lines;
@@ -208,6 +212,12 @@ fn music(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
         let main = if crate::lyrics::is_instrumental(&main) { "♪".into() } else { main };
         let tr = if m.cfg.translate { cur.and_then(|i| m.lyrics.translated.get(i)).filter(|s| !s.is_empty()) } else { None };
         ui.c.text(&main, x, ly + (1.0 - t) * 6.0, w - 8.0, 18.0, Weight::Bold, a(with_alpha(TEXT, 0.4 + 0.6 * t)), Align::Left);
+        if apart {
+            ui.c.text(l(en, "Another version of this song. Click the line you hear now.", "Lirik dari versi lain lagu ini. Klik baris yang sedang kamu dengar."), x, y + 142.0, w - 8.0, 11.5, Weight::Semibold, a(AMBER), Align::Left);
+        }
+        if let Some(i) = cur {
+            ui.hit(x - 6.0, ly - 12.0, w, 24.0, Action::LyricHere(i));
+        }
         let next_y = if let Some(tr) = tr {
             ui.c.text(tr, x, ly + 21.0, w - 8.0, 12.0, Weight::Medium, a(mix(acc, WHITE, 0.45)), Align::Left);
             ly + 46.0
@@ -218,7 +228,10 @@ fn music(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
         let next = if cur.is_some() { idx + 1 } else { 0 };
         let room = ((y + h - 96.0 - next_y) / 22.0).max(0.0) as usize + 1;
         for (i, n) in lines.iter().skip(next).take(room.min(3)).enumerate() {
-            ui.c.text(&n.text, x, next_y + 22.0 * i as f32 + (1.0 - t) * 8.0, w - 8.0, 13.5, Weight::Medium, a(with_alpha(WHITE, 0.50 - 0.15 * i as f32)), Align::Left);
+            let ny = next_y + 22.0 * i as f32;
+            let hov = ui.hovered(x - 6.0, ny - 11.0, w, 22.0);
+            ui.c.text(&n.text, x, ny + (1.0 - t) * 8.0, w - 8.0, 13.5, Weight::Medium, a(with_alpha(WHITE, if hov { 0.85 } else { 0.50 - 0.15 * i as f32 })), Align::Left);
+            ui.hit(x - 6.0, ny - 11.0, w, 22.0, Action::LyricHere(next + i));
         }
     } else {
         let msg = if !m.cfg.lyrics {
@@ -539,8 +552,137 @@ fn clip(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     ui.c.text(foot, x, y + h - 22.0, w, 11.0, Weight::Medium, a(TEXT_3), Align::Left);
 }
 
+/// A time to set on the left, the alarms there are on the right.
+fn alarms(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let en = m.en();
+    let a = |c: Color| with_alpha(c, alpha);
+    let d = &m.draft;
+    let lw = 190.0;
+    ui.c.rect(x, y + 20.0, lw, h - 38.0, 22.0, a(SURFACE));
+    // Hours and minutes, each with more above and less below.
+    let half = lw / 2.0;
+    let ty = y + 84.0;
+    for (i, (v, by)) in [(d.at / 60, 60), (d.at % 60, 5)].into_iter().enumerate() {
+        let cx = x + 8.0 + i as f32 * (half - 8.0);
+        for (up, icon, cy) in [(1, Icon::Plus, ty - 42.0), (-1, Icon::Minus, ty + 42.0)] {
+            let (bx, bw) = (cx + half / 2.0 - 34.0, 60.0);
+            let hov = ui.hovered(bx, cy - 13.0, bw, 26.0);
+            if hov {
+                ui.c.rect(bx, cy - 13.0, bw, 26.0, 11.0, a(SURFACE_HI));
+            }
+            icons::draw(ui.c, icon, bx + bw / 2.0, cy, 13.0, a(if hov { TEXT } else { TEXT_2 }));
+            ui.hit(bx, cy - 13.0, bw, 26.0, Action::AlarmStep(by * up));
+        }
+        ui.c.text_ex(&format!("{v:02}"), cx - 4.0, ty, half, 42.0, Weight::Heavy, -0.03, a(TEXT), Align::Center, None);
+    }
+    ui.c.text(":", x, ty - 3.0, lw, 34.0, Weight::Bold, a(AMBER), Align::Center);
+    // The days; none of them means once.
+    let names = if en { ["M", "T", "W", "T", "F", "S", "S"] } else { ["S", "S", "R", "K", "J", "S", "M"] };
+    let step = (lw - 20.0) / 7.0;
+    let dy = y + 162.0;
+    for (i, n) in names.iter().enumerate() {
+        let cx = x + 10.0 + step * (i as f32 + 0.5);
+        let on = d.days >> i & 1 == 1;
+        let hov = ui.hovered(cx - step / 2.0, dy - 14.0, step, 28.0);
+        ui.c.circle(cx, dy, 10.8, a(if on { AMBER } else if hov { SURFACE_HI } else { SURFACE }));
+        ui.c.text(n, cx - 12.0, dy, 24.0, 11.0, Weight::Bold, a(if on { (40, 24, 4, 255) } else { TEXT_2 }), Align::Center);
+        ui.hit(cx - step / 2.0, dy - 14.0, step, 28.0, Action::AlarmDay(i as u8));
+    }
+    // The usual choices in one press.
+    let all = crate::day::EVERY_DAY;
+    let week = crate::day::WORKDAYS;
+    for (i, (name, days, bw)) in [(l(en, "Once", "Sekali"), 0, 50.0), (l(en, "Mon–Fri", "Sen–Jum"), week, 58.0), (l(en, "Daily", "Harian"), all, 50.0)].into_iter().enumerate() {
+        let bx = x + 12.0 + [0.0, 54.0, 116.0][i];
+        let (on, hov) = (d.days == days, ui.hovered(bx, y + 183.0, bw, 24.0));
+        if on || hov {
+            ui.c.rect(bx, y + 184.0, bw, 22.0, 9.0, a(if on { with_alpha(AMBER, 0.16) } else { SURFACE }));
+        }
+        ui.c.text(name, bx, y + 195.0, bw, 11.0, Weight::Semibold, a(if on { AMBER } else { TEXT_2 }), Align::Center);
+        ui.hit(bx, y + 183.0, bw, 24.0, Action::AlarmDays(days));
+    }
+    let ny = y + 228.0;
+    ui.c.rect(x + 12.0, ny - 15.0, lw - 24.0, 30.0, 11.0, a((0, 0, 0, 60)));
+    let caret = |ui: &mut Ui, at: f32| ui.c.rect(at, ny - 7.0, 1.4, 14.0, 0.7, a(AMBER));
+    if d.label.is_empty() {
+        ui.c.text(l(en, "Type a name", "Ketik nama"), x + 26.0, ny, lw - 50.0, 12.0, Weight::Medium, a(TEXT_3), Align::Left);
+        caret(ui, x + 22.0);
+    } else {
+        // A long name shows its end, where one types.
+        let mut s = d.label.as_str();
+        while ui.c.measure(s, 12.0, Weight::Semibold) > lw - 56.0 {
+            let Some(c) = s.chars().next() else { break };
+            s = &s[c.len_utf8()..];
+        }
+        let tw = ui.c.text(s, x + 24.0, ny, lw - 44.0, 12.0, Weight::Semibold, a(TEXT), Align::Left);
+        caret(ui, x + 26.0 + tw);
+    }
+    let by = y + h - 72.0 - 32.0;
+    let label = if d.id.is_some() { l(en, "Save", "Simpan") } else { l(en, "Add alarm", "Pasang alarm") };
+    let bw = if d.id.is_some() { lw - 24.0 - 46.0 } else { lw - 24.0 };
+    ui.button(x + 12.0, by, bw, 40.0, label, Style::Primary, Action::AlarmAdd);
+    if d.id.is_some() {
+        ui.icon_button(x + lw - 52.0, by, 40.0, Icon::Close, Style::Quiet, Action::AlarmCancel);
+    }
+    let when = crate::day::Alarm { at: d.at, days: d.days, ..Default::default() }.next(m.wall) - m.wall;
+    ui.c.text(&format!("{} {}", l(en, "Rings in", "Berbunyi dalam"), crate::day::span(when, en)), x, y + h - 42.0, lw, 11.0, Weight::Medium, a(TEXT_3), Align::Center);
+
+    let rx = x + lw + 18.0;
+    let rw = w - lw - 18.0;
+    let top = y + 62.0;
+    if let Some(s) = &m.snoozed {
+        let left = ((s.since - m.now) / 60.0).ceil().max(1.0) as i64;
+        ui.c.text(&format!("{} {}", l(en, "Rings again in", "Berbunyi lagi dalam"), crate::day::span(left, en)), rx, y + h - 34.0, rw - 80.0, 11.5, Weight::Semibold, a(AMBER), Align::Left);
+        ui.button(rx + rw - 72.0, y + h - 48.0, 72.0, 28.0, l(en, "Stop", "Matikan"), Style::Quiet, Action::AlarmStop);
+    } else {
+        ui.c.text(l(en, "Rings while this PC is awake.", "Berbunyi selama PC ini menyala."), rx, y + h - 34.0, rw, 11.0, Weight::Medium, a(TEXT_3), Align::Left);
+    }
+    if m.alarms.is_empty() {
+        icons::draw(ui.c, Icon::Bell, rx + rw / 2.0, y + 142.0, 28.0, a(AMBER));
+        ui.c.text(l(en, "No alarms yet", "Belum ada alarm"), rx, y + 178.0, rw, 14.0, Weight::Bold, a(TEXT), Align::Center);
+        ui.c.text(l(en, "Set a time and press Add alarm.", "Atur jam, lalu tekan Pasang alarm."), rx, y + 199.0, rw, 11.5, Weight::Medium, a(TEXT_2), Align::Center);
+        return;
+    }
+    let from = m.first_row(m.alarms.len(), ALARM_ROWS);
+    scrollbar(ui, rx + rw + 5.0, top, 58.0 * ALARM_ROWS as f32 - 8.0, m.alarms.len(), ALARM_ROWS, from, alpha);
+    let next = m.next_alarm().map(|(al, min)| (al.id, min));
+    for (i, al) in m.alarms.iter().skip(from).take(ALARM_ROWS).enumerate() {
+        let ry = top + 58.0 * i as f32;
+        let cy = ry + 25.0;
+        let hov = ui.hovered(rx, ry, rw, 50.0);
+        let open = d.id == Some(al.id);
+        ui.c.rect(rx, ry, rw, 50.0, 15.0, a(if hov { SURFACE_HI } else { SURFACE }));
+        if open {
+            ui.c.stroke_rect(rx, ry, rw, 50.0, 15.0, 1.4, a(AMBER));
+        }
+        ui.hit(rx, ry, rw, 50.0, Action::AlarmEdit(al.id));
+        ui.c.text_ex(&crate::day::hhmm(al.at), rx + 14.0, cy, 70.0, 21.0, Weight::Heavy, -0.02, a(if al.on { TEXT } else { TEXT_3 }), Align::Left, None);
+        let tw = rw - 84.0 - if hov { 88.0 } else { 62.0 };
+        let days = crate::day::days_text(al.days, en);
+        // The next one says how long it still takes.
+        let (sub, col) = match next.filter(|n| n.0 == al.id) {
+            Some((_, min)) => (format!("{} {}", l(en, "in", "dalam"), crate::day::span(min, en)), AMBER),
+            None => (days.clone(), TEXT_3),
+        };
+        if al.label.is_empty() && sub == days {
+            ui.c.text(&days, rx + 84.0, cy, tw, 12.0, Weight::Medium, a(TEXT_2), Align::Left);
+        } else {
+            ui.c.text(if al.label.is_empty() { &days } else { &al.label }, rx + 84.0, cy - 8.0, tw, 12.5, Weight::Semibold, a(if al.on { TEXT } else { TEXT_2 }), Align::Left);
+            ui.c.text(&sub, rx + 84.0, cy + 9.0, tw, 11.0, Weight::Medium, a(col), Align::Left);
+        }
+        if hov {
+            ui.icon_button(rx + rw - 82.0, cy - 13.0, 26.0, Icon::Trash, Style::Ghost, Action::AlarmDelete(al.id));
+        }
+        ui.switch(rx + rw - 52.0, cy - 11.5, al.on, Action::AlarmToggle(al.id));
+    }
+}
+
 fn focus(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let en = m.en();
+    // Two tools for time: how long, and at what hour.
+    ui.segmented(x + 208.0, y + 17.0, w - 208.0 - 52.0, 30.0, &[("Timer", !m.on_alarms, Action::AlarmPage(false)), ("Alarm", m.on_alarms, Action::AlarmPage(true))]);
+    if m.on_alarms {
+        return alarms(ui, m, x, y, w, h, alpha);
+    }
     let a = |c: Color| with_alpha(c, alpha);
     let f = &m.focus;
     let left = f.remaining(m.now);
@@ -569,13 +711,12 @@ fn focus(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
 
     let rx = x + 208.0;
     let rw = w - 208.0;
-    ui.c.text_ex(l(en, "Focus timer", "Timer fokus"), rx, y + 32.0, rw - 40.0, 19.0, Weight::Heavy, -0.02, a(TEXT), Align::Left, None);
     // One dot for each round of a set of four.
     for i in 0..4u32 {
         let done = f.rounds > 0 && i <= (f.rounds - 1) % 4;
-        ui.c.circle(rx + 4.0 + i as f32 * 13.0, y + 60.0, 3.6, a(if done { AMBER } else { (255, 255, 255, 40) }));
+        ui.c.circle(rx + 4.0 + i as f32 * 13.0, y + 64.0, 3.6, a(if done { AMBER } else { (255, 255, 255, 40) }));
     }
-    ui.c.text(&format!("{} {}", f.rounds, l(en, "rounds today", "ronde hari ini")), rx + 60.0, y + 60.0, rw - 60.0, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
+    ui.c.text(&format!("{} {}", f.rounds, l(en, "rounds today", "ronde hari ini")), rx + 60.0, y + 64.0, rw - 60.0, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
 
     let label = |ui: &mut Ui, s: &str, cy: f32| {
         ui.c.text(s, rx, cy, 76.0, 12.5, Weight::Medium, a(TEXT_2), Align::Left);
@@ -914,6 +1055,21 @@ fn no_weather(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, alpha: f32) {
     ui.c.text(body, x, y + 230.0, w, 12.0, Weight::Medium, a(TEXT_2), Align::Center);
 }
 
+/// "‹ Jakarta ›": both ways through the cities, always in the same place.
+#[allow(clippy::too_many_arguments)]
+fn city_name(ui: &mut Ui, name: &str, x: f32, cy: f32, w: f32, alpha: f32) {
+    const D: f32 = 28.0;
+    ui.c.rect(x, cy - D / 2.0, w + D * 2.0, D, D / 2.0, with_alpha((10, 14, 24, 90), alpha));
+    for (bx, icon, by) in [(x, Icon::Left, -1), (x + D + w, Icon::Right, 1)] {
+        if ui.hovered(bx, cy - D / 2.0, D, D) {
+            ui.c.circle(bx + D / 2.0, cy, D / 2.0 - 2.0, with_alpha((255, 255, 255, 46), alpha));
+        }
+        icons::draw(ui.c, icon, bx + D / 2.0, cy, 11.0, with_alpha(TEXT, alpha));
+        ui.hit(bx, cy - D / 2.0, D, D, Action::CityStep(by));
+    }
+    ui.c.text(name, x + D, cy, w, 12.5, Weight::Bold, with_alpha(TEXT, alpha), Align::Center);
+}
+
 /// Now, the next hours, and what it feels like outside.
 fn weather(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let en = m.en();
@@ -927,12 +1083,11 @@ fn weather(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) 
     let top = y + 62.0;
     super::sky::card(ui, m, x, top, w, 118.0, alpha, false);
     ui.c.rect(x, top, w, 118.0, 20.0, a((8, 10, 18, 84)));
-    ui.c.text(&m.day.city, x + 20.0, top + 24.0, 200.0, 13.0, Weight::Semibold, a(TEXT), Align::Left);
+    city_name(ui, &m.day.city, x + 10.0, top + 24.0, 100.0, alpha);
     ui.c.text_ex(&format!("{:.0}°", wx.temp), x + 18.0, top + 66.0, 130.0, 48.0, Weight::Heavy, -0.04, a(WHITE), Align::Left, None);
     super::sky::weather_icon(ui, wx.code, is_day((m.day.now_min / 60) as u8), x + w - 52.0, top + 44.0, 2.4, alpha);
     ui.c.text(crate::day::weather_word(wx.code, en), x + w - 200.0, top + 80.0, 180.0, 13.0, Weight::Semibold, a(TEXT), Align::Right);
     ui.c.text(&format!("{:.0}° / {:.0}°", wx.high, wx.low), x + w - 200.0, top + 99.0, 180.0, 12.0, Weight::Medium, a((235, 240, 248, 200)), Align::Right);
-    ui.hit(x, top, w, 118.0, Action::CityNext);
 
     let hy = top + 128.0;
     ui.c.rect(x, hy, w, 100.0, 18.0, a(SURFACE));
@@ -1059,12 +1214,11 @@ fn day(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, alpha: f32) {
         crate::day::Sun::AlwaysDown => l(en, "The sun stays down all day", "Matahari tidak terbit hari ini").to_string(),
     };
     ui.c.text(&line, x + 80.0, py + 86.0, w - 160.0, 12.5, Weight::Semibold, a(TEXT), Align::Center);
-    ui.c.text(&d.city, x + 18.0, py + 20.0, 150.0, 12.5, Weight::Bold, a(TEXT), Align::Left);
+    city_name(ui, &d.city, x + 8.0, py + 21.0, 82.0, alpha);
     if let Some(wx) = d.weather.filter(|_| m.cfg.weather) {
         ui.c.text(&format!("{:.0}°  {}", wx.temp, crate::day::weather_word(wx.code, en)), x + w - 218.0, py + 20.0, 200.0, 12.5, Weight::Semibold, a(TEXT), Align::Right);
         ui.hit(x + w - 180.0, py + 4.0, 176.0, 32.0, Action::DayPage(2));
     }
-    ui.hit(x + 4.0, py + 4.0, 120.0, 32.0, Action::CityNext);
 
     // World clock.
     let cy0 = py + 114.0;

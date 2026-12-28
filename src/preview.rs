@@ -120,6 +120,10 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     shot(&mut m, &mut text, dir, "06-hud-volume.png")?;
     m.show_hud(Hud::Battery { pct: 82, charging: true });
     shot(&mut m, &mut text, dir, "07-hud-battery.png")?;
+    m.show_hud(Hud::Battery { pct: 99, charging: false });
+    shot(&mut m, &mut text, dir, "07b-hud-battery.png")?;
+    m.show_hud(Hud::Brightness { pct: 40 });
+    shot(&mut m, &mut text, dir, "07c-hud-brightness.png")?;
     m.show_hud(Hud::Device { name: "Buds Pro".into(), kind: DeviceKind::Bluetooth, battery: Some(70) });
     shot(&mut m, &mut text, dir, "08-hud-device.png")?;
     m.hud = None;
@@ -151,6 +155,9 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.expanded = true;
     m.tab = Tab::Music;
     shot(&mut m, &mut text, dir, "20-music.png")?;
+    m.lyrics.candidates[0].duration = 180.0;
+    shot(&mut m, &mut text, dir, "20a-music-other-version.png")?;
+    m.lyrics.candidates[0].duration = 0.0;
     // The same tab with the mouse on the position bar, and on a symbol.
     let pointed = |m: &mut Island, text: &mut Text, what: fn(&Action) -> bool| {
         let (_, f) = render::render(m, text, 1.0);
@@ -216,6 +223,17 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.focus.ends_at = m.now + 17.0 * 60.0 + 12.0;
     m.focus.rounds = 2;
     shot(&mut m, &mut text, dir, "25-focus.png")?;
+    m.on_alarms = true;
+    m.wall = 7 * 1440 + 1300;
+    shot(&mut m, &mut text, dir, "25b-alarm-empty.png")?;
+    let al = |id, at, label: &str, days, on| crate::day::Alarm { id, at, label: label.into(), days, on };
+    m.alarms = vec![al(1, 300, "", 0x7f, true), al(2, 450, "Kuliah pagi", 0x1f, true), al(3, 780, "Minum obat", 0, false), al(4, 1290, "", 0b101, true), al(5, 1380, "x", 0, true)];
+    pointed(&mut m, &mut text, |a| *a == Action::AlarmToggle(2));
+    m.hover = m.hover.map(|(x, y)| (x - 160.0, y));
+    m.handle(Action::AlarmEdit(2));
+    shot(&mut m, &mut text, dir, "25c-alarm.png")?;
+    m.hover = None;
+    m.on_alarms = false;
     m.tab = Tab::Controls;
     m.stats = Stats { cpu: 23.0, ram_pct: 61.0, ram_used_gb: 9.8, ram_total_gb: 16.0, own_mb: 4.1, ping_ms: Some(18), ping_running: false, ping_failed: false, battery: Some((82, true)), uptime_h: 5.0, net_down: 2_400_000.0, net_up: 180_000.0, disk: (182.0, 512.0) };
     m.volume = Some((62, false));
@@ -286,6 +304,9 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.tour = Some(0);
     shot(&mut m, &mut text, dir, "28-tour.png")?;
     m.tour = None;
+    m.ringing = Some(Ringing { at: 450, label: "Kuliah pagi".into(), since: m.now - 1.2 });
+    shot(&mut m, &mut text, dir, "17-alarm.png")?;
+    m.ringing = None;
     m.dropping = Some(3);
     shot(&mut m, &mut text, dir, "14-drop.png")?;
     m.dropping = None;

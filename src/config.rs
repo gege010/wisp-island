@@ -38,6 +38,9 @@ pub struct Settings {
     pub focus_auto: bool,
     /// A soft sound when a part is over.
     pub focus_sound: bool,
+    /// The sound of the timer and the alarm, one of `sound::TONES`.
+    pub tone: String,
+    pub snooze_minutes: u32,
     /// Keep a history of what is copied.
     pub clipboard: bool,
     /// Confirm a copy with a small bubble beside the island.
@@ -109,6 +112,8 @@ impl Default for Settings {
             break_minutes: 5,
             focus_auto: false,
             focus_sound: true,
+            tone: "chime".into(),
+            snooze_minutes: 5,
             clipboard: true,
             copy_bubble: true,
             agent_bubble: true,
@@ -186,6 +191,10 @@ impl Settings {
             self.eye_minutes = 0;
         }
         self.water_goal = self.water_goal.clamp(4, 12);
+        self.snooze_minutes = self.snooze_minutes.clamp(1, 60);
+        if !crate::sound::TONES.iter().any(|t| t.0 == self.tone) {
+            self.tone = "chime".into();
+        }
         if !matches!(self.language.as_str(), "id" | "en") {
             self.language = "id".into();
         }

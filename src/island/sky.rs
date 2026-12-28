@@ -262,6 +262,9 @@ fn next(m: &Island) -> String {
     if let Some(t) = d.todos.iter().filter(|t| !t.done && t.at.is_some_and(|at| at >= d.now_min)).min_by_key(|t| t.at) {
         return format!("{} {}", hhmm(t.at.unwrap_or(0)), t.title);
     }
+    if let Some((al, _)) = m.next_alarm().filter(|(_, min)| *min <= 12 * 60) {
+        return format!("Alarm {}", hhmm(al.at));
+    }
     match d.sun {
         Sun::Day { rise, set } if d.now_min >= rise && d.now_min < set => format!("{} {}", l(en, "Sunset", "Terbenam"), hhmm(set)),
         Sun::Day { rise, .. } => format!("{} {}", l(en, "Sunrise", "Terbit"), hhmm(rise)),

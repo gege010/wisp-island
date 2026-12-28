@@ -104,7 +104,7 @@ pub fn local_time() -> windows_sys::Win32::Foundation::SYSTEMTIME {
 }
 
 /// Minutes since 1601 for a SYSTEMTIME (whatever zone it is in).
-fn st_minutes(t: &SYSTEMTIME) -> i64 {
+pub fn st_minutes(t: &SYSTEMTIME) -> i64 {
     let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     unsafe { windows_sys::Win32::System::Time::SystemTimeToFileTime(t, &mut ft) };
     ((ft.dwHighDateTime as i64) << 32 | ft.dwLowDateTime as i64) / 600_000_000

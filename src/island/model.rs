@@ -34,6 +34,8 @@ pub struct Media {
     pub hold_until: f64,
     /// Players Windows knows of; with more than one the person can switch.
     pub players: usize,
+    /// How much faster than normal it plays; 0 is normal speed.
+    pub faster: f64,
 }
 
 /// How long a paused song stays in the closed island, in seconds.
@@ -53,19 +55,27 @@ const ACTIVITY_FOR: f64 = 20.0 * 60.0;
 
 impl Media {
     pub fn position_now(&self, now: f64) -> f64 {
-        let p = if self.playing { self.position + (now - self.read_at) } else { self.position };
+        let p = if self.playing { self.position + (now - self.read_at) * (1.0 + self.faster) } else { self.position };
         if self.duration > 0.0 { p.clamp(0.0, self.duration) } else { p.max(0.0) }
     }
     /// Takes a position the player reported. Small differences come from the
     /// player's coarse clock and would make the bar and lyrics jump, so they
-    /// are ignored.
+    /// are only taken over in part: a real one is gone after a few reports.
     pub fn sync_position(&mut self, reported: f64, now: f64, force: bool) {
-        let off = (self.position_now(now) - reported).abs();
-        if !force && (off < 0.4 || now < self.hold_until) {
+        let here = self.position_now(now);
+        let off = reported - here;
+        if !force && now < self.hold_until {
             return;
         }
-        self.position = reported;
+        self.position = if force || off.abs() >= 0.4 { reported } else { here + off * 0.35 };
         self.read_at = now;
+    }
+    pub fn set_rate(&mut self, rate: f64, now: f64) {
+        if (self.faster - (rate - 1.0)).abs() > 0.001 {
+            self.position = self.position_now(now);
+            self.read_at = now;
+            self.faster = rate - 1.0;
+        }
     }
     pub fn set_playing(&mut self, on: bool, now: f64) {
         if self.playing != on {
@@ -91,6 +101,32 @@ pub struct Lyrics {
     pub offset: f64,
     pub loading: bool,
     pub missing: bool,
+}
+
+/// Tells a brightness the person set from one that Windows reports for other
+/// reasons: the charger, the dimming of an idle screen, waking up, or a
+/// driver that repeats itself.
+#[derive(Default)]
+pub struct Dimmer {
+    known: Option<u8>,
+    quiet_until: f64,
+}
+
+impl Dimmer {
+    /// Windows is about to change the screen by itself.
+    pub fn quiet(&mut self, now: f64) {
+        self.quiet_until = now + 4.0;
+    }
+
+    /// Whether a reported level is news. `real` is what the screen itself says
+    /// it is set to, on battery and on power, when it can be asked.
+    pub fn news(&mut self, pct: u8, real: Option<(u8, u8)>, now: f64) -> bool {
+        if real.is_some_and(|(a, b)| pct != a && pct != b) {
+            return false;
+        }
+        let old = self.known.replace(pct);
+        old.is_some_and(|o| o != pct) && now >= self.quiet_until
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -347,6 +383,8 @@ pub enum Action {
     OffsetLyrics(f64),
     ToggleTranslate,
     NextCandidate,
+    /// This line is being sung right now: moves all of them to fit.
+    LyricHere(usize),
     FocusStartPause,
     FocusReset,
     FocusMinutes(u32),
@@ -410,7 +448,25 @@ pub enum Action {
     WaterSet(u8),
     TodoToggle(u64),
     TodoEdit,
-    CityNext,
+    /// The city after or before this one.
+    CityStep(i32),
+    /// The page of the Focus section: timer or alarm.
+    AlarmPage(bool),
+    /// The time being set, by so many minutes.
+    AlarmStep(i32),
+    /// A day of the week on or off, Monday first.
+    AlarmDay(u8),
+    /// Rings on exactly these days.
+    AlarmDays(u8),
+    /// Saves the time being set, as a new alarm or over the opened one.
+    AlarmAdd,
+    /// Opens an alarm to change it.
+    AlarmEdit(u64),
+    AlarmCancel,
+    AlarmToggle(u64),
+    AlarmDelete(u64),
+    AlarmStop,
+    AlarmSnooze,
     /// The settings page with the update button.
     About,
 }
@@ -432,6 +488,7 @@ pub enum Effect {
     AppBanners,
     SaveSettings,
     SaveLyricOffset(f64),
+    SaveLyricChoice,
     Translate,
     PulseSync(usize),
     Transfer(bool),
@@ -465,6 +522,8 @@ pub enum Effect {
     TodoToggle(u64),
     TodoEdit,
     Weather,
+    City,
+    AlarmSave,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -492,6 +551,40 @@ pub struct DayView {
     /// First day of the week in this Windows: 0 for Sunday.
     pub week_start: u32,
 }
+
+/// An alarm that rings now, or will again after a snooze.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ringing {
+    pub at: i32,
+    pub label: String,
+    /// When it began, or when it rings again.
+    pub since: f64,
+}
+
+/// The alarm being set on the Alarm page.
+#[derive(Clone, Debug)]
+pub struct Draft {
+    pub at: i32,
+    pub days: u8,
+    pub label: String,
+    /// The alarm that is changed; None makes a new one.
+    pub id: Option<u64>,
+    /// Digits typed for the time, and when the last one came.
+    typed: Option<(String, f64)>,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self { at: 7 * 60, days: 0, label: String::new(), id: None, typed: None }
+    }
+}
+
+/// An alarm nobody answers stops after this many seconds.
+const RING_FOR: f64 = 120.0;
+/// An alarm found this many minutes late, after sleep, no longer rings.
+const TOO_LATE: i64 = 10;
+/// Rows of the alarm list.
+pub const ALARM_ROWS: usize = 4;
 
 /// Something small beside the closed island.
 #[derive(Clone, Copy)]
@@ -595,6 +688,14 @@ pub struct Island {
     pub chime: bool,
     /// Digits typed for the timer, and when the last one came.
     pub typed: Option<(u32, f64)>,
+    /// Local minutes since 1601, as the clock shows them; 0 at the start.
+    pub wall: i64,
+    pub alarms: Vec<crate::day::Alarm>,
+    pub ringing: Option<Ringing>,
+    pub snoozed: Option<Ringing>,
+    pub draft: Draft,
+    /// The Focus section shows the alarms.
+    pub on_alarms: bool,
 }
 
 pub fn l<'a>(en: bool, english: &'a str, indonesian: &'a str) -> &'a str {
@@ -681,6 +782,12 @@ impl Island {
             volume: None,
             chime: false,
             typed: None,
+            wall: 0,
+            alarms: Vec::new(),
+            ringing: None,
+            snoozed: None,
+            draft: Draft::default(),
+            on_alarms: false,
         };
         s.focus.left = s.cfg.focus_minutes as f64 * 60.0;
         s.focus.total = s.focus.left;
@@ -707,6 +814,9 @@ impl Island {
     /// change. Everything that goes on for longer shares the island: one
     /// leads, up to two others wait in bubbles beside it (see `going_on`).
     pub fn compact(&self) -> Compact {
+        if self.ringing.is_some() {
+            return Compact::Alarm;
+        }
         if matches!(self.voice, Voice::Listening { .. } | Voice::Transcribing | Voice::Preparing(_)) {
             return Compact::Voice;
         }
@@ -776,7 +886,7 @@ impl Island {
     /// What waits in the bubbles, most important first.
     pub fn beside(&self) -> [Option<Compact>; 2] {
         let lead = self.compact();
-        if self.expanded || matches!(lead, Compact::Voice | Compact::Drop | Compact::Tour | Compact::Toast) {
+        if self.expanded || matches!(lead, Compact::Alarm | Compact::Voice | Compact::Drop | Compact::Tour | Compact::Toast) {
             return [None; 2];
         }
         let copied = (self.now < self.copied_until).then_some(Compact::Copied);
@@ -832,10 +942,17 @@ impl Island {
         crate::lyrics::line_at(&self.lyrics.lines, self.media.position_now(self.now) + self.lyrics.offset)
     }
 
+    /// Whether the lyrics can be in time with what is playing. Lyrics the
+    /// person shifted or chose are trusted.
+    pub fn lyrics_fit(&self) -> bool {
+        self.lyrics.offset != 0.0 || self.lyrics.candidates.get(self.lyrics.chosen).is_none_or(|c| c.fits(self.media.duration))
+    }
+
     /// The line for the closed island. In an instrumental part there is none,
-    /// and the song's name says more than a lone note.
+    /// and the song's name says more than a lone note. It also says more than
+    /// a line that is not the one being sung.
     pub fn sung_line(&self) -> Option<usize> {
-        self.current_lyric().filter(|&i| self.lyrics.lines[i].text.chars().any(char::is_alphanumeric))
+        self.current_lyric().filter(|_| self.lyrics_fit()).filter(|&i| self.lyrics.lines[i].text.chars().any(char::is_alphanumeric))
     }
 
     pub fn target_size(&self) -> (f32, f32, f32) {
@@ -877,6 +994,7 @@ impl Island {
             Compact::Watch => (196.0, 34.0),
             Compact::Toast => (392.0, if self.toast.as_ref().is_some_and(|t| t.long()) { 94.0 } else { 78.0 }),
             Compact::Voice => (if matches!(self.voice, Voice::Listening { .. }) { 372.0 } else { 300.0 }, 46.0),
+            Compact::Alarm => (440.0, 92.0),
             Compact::Tour => (440.0, 168.0),
             Compact::Drop => (360.0, 92.0),
             // These two only live in bubbles.
@@ -917,6 +1035,16 @@ impl Island {
         }
         if self.focus.running && self.focus.ends_at <= now {
             self.finish_focus_phase();
+        }
+        if self.ringing.as_ref().is_some_and(|r| now - r.since >= RING_FOR) {
+            if let Some(r) = self.ringing.take() {
+                self.missed(r.at, &r.label);
+            }
+        }
+        if self.snoozed.as_ref().is_some_and(|r| r.since <= now) {
+            if let Some(r) = self.snoozed.take() {
+                self.ring(r.at, r.label);
+            }
         }
         let on = [self.focus.running, self.activity.is_some(), self.cfg.downloads && !self.downloads.is_empty()];
         for (b, on) in self.began.iter_mut().zip(on) {
@@ -971,7 +1099,7 @@ impl Island {
         match self.compact() {
             Compact::Media => self.media.playing,
             Compact::Activity => self.activity.as_ref().is_some_and(|a| a.progress.is_none()),
-            Compact::Voice => true,
+            Compact::Voice | Compact::Alarm => true,
             Compact::Download => self.downloads.iter().any(|d| !d.paused),
             _ => false,
         }
@@ -1004,6 +1132,9 @@ impl Island {
                     next = next.min(t - self.now + 0.01);
                 }
             }
+        }
+        for at in self.snoozed.iter().map(|r| r.since).chain(self.ringing.iter().map(|r| r.since + RING_FOR)) {
+            next = next.min(at - self.now + 0.01);
         }
         if self.focus.running {
             next = next.min(if visible { 1.0 } else { self.focus.ends_at - self.now });
@@ -1151,6 +1282,86 @@ impl Island {
         }
     }
 
+    /// The Focus section shows the alarms.
+    pub fn alarm_page(&self) -> bool {
+        self.tab == Tab::Focus && self.on_alarms
+    }
+
+    /// The clock moved on: rings what is due. Returns true when an alarm that
+    /// rings once was used up.
+    pub fn clock_minute(&mut self, wall: i64) -> bool {
+        let last = std::mem::replace(&mut self.wall, wall);
+        if last == 0 || wall <= last {
+            return false;
+        }
+        let (mut due, mut used) = (Vec::new(), false);
+        for a in self.alarms.iter_mut().filter(|a| a.on) {
+            if let Some(m) = a.rang(last + 1, wall) {
+                if a.days == 0 {
+                    a.on = false;
+                    used = true;
+                }
+                due.push((m, a.at, a.label.clone()));
+            }
+        }
+        due.sort();
+        for (m, at, label) in due {
+            if wall - m > TOO_LATE { self.missed(at, &label) } else { self.ring(at, label) }
+        }
+        used
+    }
+
+    fn ring(&mut self, at: i32, label: String) {
+        // Two at the same time: the first one stays as a message.
+        if let Some(r) = self.ringing.take() {
+            self.missed(r.at, &r.label);
+        }
+        self.expanded = false;
+        self.ringing = Some(Ringing { at, label, since: self.now });
+    }
+
+    fn missed(&mut self, at: i32, label: &str) {
+        let en = self.en();
+        let title = format!("{} {}", l(en, "Missed alarm", "Alarm terlewat"), crate::day::hhmm(at));
+        self.push_toast_to(ToastKind::Warn, &title, if label.is_empty() { l(en, "Nobody stopped it", "Tidak ada yang mematikannya") } else { label }, Some(Tab::Focus));
+    }
+
+    /// The alarm that rings next, and in how many minutes.
+    pub fn next_alarm(&self) -> Option<(&crate::day::Alarm, i64)> {
+        self.alarms.iter().filter(|a| a.on).map(|a| (a, a.next(self.wall) - self.wall)).min_by_key(|(_, m)| *m)
+    }
+
+    /// Keys on the Alarm page: digits set the time, letters the name.
+    pub fn type_alarm(&mut self, c: char) {
+        let now = self.now;
+        let d = &mut self.draft;
+        if c == '\u{8}' {
+            d.label.pop();
+        } else if c.is_ascii_digit() && d.label.is_empty() {
+            let mut s = d.typed.take().filter(|(s, at)| now - at < 1.6 && s.len() < 4).map(|t| t.0).unwrap_or_default();
+            s.push(c);
+            // "7" is 07:00, "73" 07:03, "730" 07:30, and "0730" as well.
+            let time = |h: i32, m: i32| (h < 24 && m < 60).then_some(h * 60 + m);
+            let n: i32 = s.parse().unwrap_or(0);
+            let short = time(n / 100, n % 100).filter(|_| s.len() == 4 || !s.starts_with('0'));
+            let at = match s.len() {
+                1 => time(n, 0),
+                2 => time(n, 0).or(time(n / 10, n % 10)),
+                // On the way to "1930" and "0730".
+                3 => short.or(time(n / 10, n % 10)),
+                _ => short,
+            };
+            d.at = at.unwrap_or_else(|| {
+                // Not a time: this digit begins a new one.
+                s = c.to_string();
+                n % 10 * 60
+            });
+            d.typed = Some((s, now));
+        } else if !c.is_control() && (c != ' ' || !d.label.is_empty()) && d.label.chars().count() < 40 {
+            d.label.push(c);
+        }
+    }
+
     fn finish_focus_phase(&mut self) {
         let en = self.en();
         let (title, body) = match self.focus.phase {
@@ -1189,13 +1400,14 @@ impl Island {
             Tab::Clip => (self.clips.found(&self.clip_query).len(), CLIP_ROWS),
             Tab::Transfer => (self.transfer.items.len(), if self.transfer.running { 3 } else { SHELF_ROWS }),
             Tab::Today if self.day_page == 0 => (self.day.todos.len(), 3),
+            Tab::Focus if self.on_alarms => (self.alarms.len(), ALARM_ROWS),
             _ => (0, 0),
         }
     }
 
     pub fn wheel(&mut self, up: bool) {
         match self.tab {
-            Tab::Focus => return self.set_focus_minutes(if up { self.cfg.focus_minutes + 1 } else { self.cfg.focus_minutes.saturating_sub(1) }),
+            Tab::Focus if !self.on_alarms => return self.set_focus_minutes(if up { self.cfg.focus_minutes + 1 } else { self.cfg.focus_minutes.saturating_sub(1) }),
             Tab::Today if self.day_page == 1 => {
                 self.month = (self.month + if up { -1 } else { 1 }).clamp(-1200, 1200);
                 return;
@@ -1238,6 +1450,9 @@ impl Island {
         let mut fx = Vec::new();
         match action {
             Action::Expand => {
+                if self.ringing.is_some() {
+                    return self.handle(Action::AlarmStop);
+                }
                 if self.compact() == Compact::Toast {
                     // A click on a message opens what it is about.
                     let t = self.toast.take();
@@ -1320,9 +1535,19 @@ impl Island {
                     self.lyrics.chosen = (self.lyrics.chosen + 1) % self.lyrics.candidates.len();
                     self.lyrics.lines = crate::lyrics::parse_lrc(&self.lyrics.candidates[self.lyrics.chosen].lrc);
                     self.lyrics.translated.clear();
+                    for (i, c) in self.lyrics.candidates.iter_mut().enumerate() {
+                        c.picked = i == self.lyrics.chosen;
+                    }
+                    fx.push(Effect::SaveLyricChoice);
                     if self.cfg.translate {
                         fx.push(Effect::Translate);
                     }
+                }
+            }
+            Action::LyricHere(i) => {
+                if let Some(at) = self.lyrics.lines.get(i).map(|l| l.at) {
+                    self.lyrics.offset = ((at - self.media.position_now(self.now)) * 10.0).round() / 10.0;
+                    fx.push(Effect::SaveLyricOffset(self.lyrics.offset));
                 }
             }
             Action::FocusStartPause => {
@@ -1525,12 +1750,69 @@ impl Island {
                 fx.push(Effect::TodoToggle(id));
             }
             Action::TodoEdit => fx.push(Effect::TodoEdit),
-            Action::CityNext => {
-                let i = crate::day::CITIES.iter().position(|c| c.key == self.cfg.city).unwrap_or(0);
-                self.cfg.city = crate::day::CITIES[(i + 1) % crate::day::CITIES.len()].key.into();
-                self.day.weather = None;
+            Action::CityStep(by) => {
+                let n = crate::day::CITIES.len() as i32;
+                let i = crate::day::CITIES.iter().position(|c| c.key == self.cfg.city).unwrap_or(0) as i32;
+                self.cfg.city = crate::day::CITIES[(i + by).rem_euclid(n) as usize].key.into();
+                fx.push(Effect::City);
                 fx.push(Effect::SaveSettings);
-                fx.push(Effect::Weather);
+            }
+            Action::AlarmPage(on) => {
+                self.on_alarms = on;
+                self.scroll = 0;
+            }
+            Action::AlarmStep(by) => {
+                // Steps of five land on round times.
+                let at = self.draft.at;
+                let to = if by.abs() == 5 && at % 5 != 0 { if by > 0 { at / 5 * 5 + 5 } else { at / 5 * 5 } } else { at + by };
+                self.draft.at = to.rem_euclid(1440);
+            }
+            Action::AlarmDay(i) => self.draft.days ^= 1 << i.min(6),
+            Action::AlarmDays(d) => self.draft.days = d & crate::day::EVERY_DAY,
+            Action::AlarmCancel => self.draft = Draft::default(),
+            Action::AlarmEdit(id) => {
+                if let Some(a) = self.alarms.iter().find(|a| a.id == id) {
+                    self.draft = if self.draft.id == Some(id) { Draft::default() } else { Draft { at: a.at, days: a.days, label: a.label.clone(), id: Some(id), typed: None } };
+                }
+            }
+            Action::AlarmAdd => {
+                let d = std::mem::take(&mut self.draft);
+                let label = d.label.trim().to_string();
+                if let Some(a) = d.id.and_then(|id| self.alarms.iter_mut().find(|a| a.id == id)) {
+                    (a.at, a.days, a.label, a.on) = (d.at, d.days, label, true);
+                } else if self.alarms.len() >= crate::day::MAX_ALARMS {
+                    self.answer(ToastKind::Warn, l(en, "The list is full", "Daftar penuh"), l(en, "Delete an alarm first", "Hapus satu alarm dulu"));
+                    return fx;
+                } else if let Some(a) = self.alarms.iter_mut().find(|a| a.at == d.at && a.days == d.days && a.label == label) {
+                    a.on = true;
+                } else {
+                    let id = self.alarms.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+                    self.alarms.push(crate::day::Alarm { id, at: d.at, label, days: d.days, on: true });
+                }
+                self.alarms.sort_by_key(|a| a.at);
+                fx.push(Effect::AlarmSave);
+            }
+            Action::AlarmToggle(id) => {
+                if let Some(a) = self.alarms.iter_mut().find(|a| a.id == id) {
+                    a.on = !a.on;
+                    fx.push(Effect::AlarmSave);
+                }
+            }
+            Action::AlarmDelete(id) => {
+                self.alarms.retain(|a| a.id != id);
+                if self.draft.id == Some(id) {
+                    self.draft = Draft::default();
+                }
+                fx.push(Effect::AlarmSave);
+            }
+            Action::AlarmStop => {
+                self.ringing = None;
+                self.snoozed = None;
+            }
+            Action::AlarmSnooze => {
+                if let Some(r) = self.ringing.take() {
+                    self.snoozed = Some(Ringing { since: self.now + self.cfg.snooze_minutes as f64 * 60.0, ..r });
+                }
             }
         }
         fx
@@ -1576,6 +1858,7 @@ pub enum Compact {
     Watch,
     Toast,
     Voice,
+    Alarm,
     Tour,
     /// Files are held over the island.
     Drop,
@@ -1589,7 +1872,7 @@ impl Compact {
     pub fn tab(self) -> Option<Tab> {
         Some(match self {
             Compact::Media => Tab::Music,
-            Compact::Focus => Tab::Focus,
+            Compact::Focus | Compact::Alarm => Tab::Focus,
             Compact::Activity | Compact::Download => Tab::Inbox,
             Compact::Watch | Compact::Agent => Tab::Agent,
             Compact::Copied => Tab::Clip,
@@ -1684,6 +1967,120 @@ mod tests {
         // Voice typing gets the island for itself.
         i.voice = Voice::Transcribing;
         assert_eq!((i.compact(), i.beside()), (Compact::Voice, [None; 2]));
+    }
+
+    #[test]
+    fn brightness_speaks_only_for_the_person() {
+        let mut d = Dimmer::default();
+        assert!(!d.news(40, None, 10.0), "the first report only tells the level");
+        assert!(!d.news(40, None, 11.0), "nothing changed");
+        assert!(d.news(50, Some((50, 80)), 12.0));
+        assert!(!d.news(99, Some((50, 80)), 13.0), "the screen is not at 99");
+        assert!(!d.news(50, Some((50, 80)), 13.1));
+        d.quiet(20.0);
+        assert!(!d.news(80, Some((50, 80)), 21.0), "the charger did this");
+        assert!(d.news(70, Some((50, 70)), 25.0));
+    }
+
+    #[test]
+    fn position_follows_the_player() {
+        let mut m = Media { playing: true, duration: 200.0, position: 50.0, read_at: 100.0, ..Default::default() };
+        m.set_rate(1.5, 102.0);
+        assert!((m.position_now(104.0) - 55.0).abs() < 1e-9);
+        m.set_rate(1.0, 104.0);
+        // A small lag goes away without a jump, a large one at once.
+        for i in 0..8 {
+            m.sync_position(55.3 + i as f64, 104.0 + i as f64, false);
+        }
+        assert!((m.position_now(111.0) - 62.3).abs() < 0.03);
+        m.sync_position(20.0, 112.0, false);
+        assert_eq!(m.position_now(112.0), 20.0);
+    }
+
+    #[test]
+    fn lyrics_of_another_version() {
+        let mut i = island();
+        playing(&mut i);
+        i.media.duration = 230.0;
+        i.media.position = 40.0;
+        i.media.read_at = i.now;
+        i.lyrics.lines = crate::lyrics::parse_lrc("[00:10.00]one\n[00:20.00]two");
+        i.lyrics.candidates = vec![crate::lyrics::Candidate { duration: 200.0, ..Default::default() }];
+        assert_eq!((i.current_lyric(), i.sung_line()), (Some(1), None), "the closed island does not guess");
+        let fx = i.handle(Action::LyricHere(0));
+        assert_eq!(fx, [Effect::SaveLyricOffset(-30.0)]);
+        assert_eq!(i.sung_line(), Some(0));
+        i.handle(Action::LyricHere(99));
+    }
+
+    #[test]
+    fn an_alarm_rings_until_answered() {
+        let mut i = island();
+        let mon = 7 * 1440 + 419;
+        assert!(!i.clock_minute(mon));
+        i.type_alarm('7');
+        i.handle(Action::AlarmAdd);
+        i.type_alarm('9');
+        i.type_alarm('3');
+        i.type_alarm('0');
+        for c in "Kuliah 2".chars() {
+            i.type_alarm(c);
+        }
+        i.handle(Action::AlarmDays(crate::day::WORKDAYS));
+        assert_eq!(i.handle(Action::AlarmAdd), [Effect::AlarmSave]);
+        assert_eq!((i.alarms[0].at, i.alarms[1].at, i.alarms[1].label.as_str()), (420, 570, "Kuliah 2"));
+        assert_eq!(i.next_alarm().map(|(a, m)| (a.at, m)), Some((420, 1)));
+        i.expanded = true;
+        assert!(i.clock_minute(mon + 1), "a single alarm is used up");
+        assert_eq!((i.expanded, i.compact(), i.alarms[0].on), (false, Compact::Alarm, false));
+        i.handle(Action::AlarmSnooze);
+        assert_ne!(i.compact(), Compact::Alarm);
+        assert!(i.next_wake(false) <= 60.0);
+        i.tick(i.now + 299.0);
+        assert!(i.ringing.is_none());
+        i.tick(i.now + 2.0);
+        assert_eq!(i.compact(), Compact::Alarm);
+        i.handle(Action::Expand);
+        assert!(i.ringing.is_none() && i.snoozed.is_none() && !i.expanded);
+        // The other one repeats, also after the PC slept for a moment.
+        assert!(!i.clock_minute(mon + 155));
+        assert!(i.ringing.is_some() && i.alarms[1].on);
+        i.tick(i.now + 121.0);
+        assert!(i.ringing.is_none() && i.inbox[0].title.contains("09:30"), "stops by itself and leaves a message");
+        // Found much later: only a message. A clock set back: nothing.
+        i.clock_minute(mon + 1440 + 400);
+        assert!(i.ringing.is_none() && i.inbox.len() == 2);
+        i.clock_minute(mon + 1440);
+        i.clock_minute(mon + 1440 + 1);
+        assert_eq!(i.inbox.len(), 2);
+    }
+
+    #[test]
+    fn alarm_times_are_typed_and_stepped() {
+        let mut i = island();
+        for (keys, at) in [("7", 420), ("12", 720), ("73", 423), ("730", 450), ("0730", 450), ("1930", 1170), ("0005", 5), ("2359", 1439), ("99", 549)] {
+            i.draft = Draft::default();
+            keys.chars().for_each(|c| i.type_alarm(c));
+            assert_eq!(i.draft.at, at, "{keys}");
+        }
+        i.draft.at = 1438;
+        i.handle(Action::AlarmStep(5));
+        assert_eq!(i.draft.at, 0);
+        i.handle(Action::AlarmStep(-60));
+        assert_eq!(i.draft.at, 1380);
+    }
+
+    #[test]
+    fn cities_go_both_ways() {
+        let mut i = island();
+        let first = i.cfg.city.clone();
+        i.handle(Action::CityStep(1));
+        assert_ne!(i.cfg.city, first);
+        i.handle(Action::CityStep(-1));
+        assert_eq!(i.cfg.city, first);
+        i.handle(Action::CityStep(-1));
+        i.handle(Action::CityStep(1));
+        assert_eq!(i.cfg.city, first);
     }
 
     #[test]
@@ -1869,7 +2266,7 @@ mod tests {
         let mut m = Media { duration: 200.0, ..Default::default() };
         m.set_playing(true, 10.0);
         m.sync_position(5.2, 15.0, false);
-        assert_eq!(m.position_now(15.0), 5.0);
+        assert!((m.position_now(15.0) - 5.07).abs() < 0.001, "taken over in part, without a jump");
         m.sync_position(50.0, 15.0, false);
         assert_eq!(m.position_now(16.0), 51.0);
         m.hold_until = 20.0;

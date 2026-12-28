@@ -132,10 +132,70 @@ pub struct Todo {
     pub at: Option<i32>,
 }
 
+/// Something that rings at a time of the day.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Alarm {
+    pub id: u64,
+    /// Minutes after midnight.
+    pub at: i32,
+    #[serde(default)]
+    pub label: String,
+    /// The days it rings, Monday in the lowest bit. 0: only once.
+    #[serde(default)]
+    pub days: u8,
+    pub on: bool,
+}
+
+pub const EVERY_DAY: u8 = 0x7f;
+pub const WORKDAYS: u8 = 0x1f;
+
+impl Alarm {
+    /// Minutes count from 1 January 1601, a Monday.
+    fn due(&self, minute: i64) -> bool {
+        minute.rem_euclid(1440) == self.at as i64 && (self.days == 0 || self.days >> minute.div_euclid(1440).rem_euclid(7) & 1 == 1)
+    }
+
+    /// The last time it was due from one minute to another, both included.
+    pub fn rang(&self, from: i64, to: i64) -> Option<i64> {
+        (0..8).map(|d| (to.div_euclid(1440) - d) * 1440 + self.at as i64).find(|m| *m <= to && self.due(*m)).filter(|m| *m >= from)
+    }
+
+    /// The next time it is due after a minute.
+    pub fn next(&self, now: i64) -> i64 {
+        (0..8).map(|d| (now.div_euclid(1440) + d) * 1440 + self.at as i64).find(|m| *m > now && self.due(*m)).unwrap_or(now + 1440)
+    }
+}
+
+/// "Every day", "Mon–Fri", "Tue, Sat"; what is empty rings once.
+pub fn days_text(days: u8, en: bool) -> String {
+    let names = if en { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] } else { ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"] };
+    match days & EVERY_DAY {
+        0 => if en { "Once" } else { "Sekali" }.into(),
+        EVERY_DAY => if en { "Every day" } else { "Tiap hari" }.into(),
+        WORKDAYS => format!("{}–{}", names[0], names[4]),
+        0x60 => if en { "Weekend" } else { "Akhir pekan" }.into(),
+        d => (0..7).filter(|i| d >> i & 1 == 1).map(|i| names[i]).collect::<Vec<_>>().join(", "),
+    }
+}
+
+/// "7h 20m" for a number of minutes.
+pub fn span(min: i64, en: bool) -> String {
+    let (d, h, m) = (min / 1440, min / 60 % 24, min % 60);
+    let (dd, hh, mm) = if en { ("d", "h", "m") } else { ("h", "j", "m") };
+    match (d, h, m) {
+        (0, 0, m) => format!("{m}{mm}"),
+        (0, h, 0) => format!("{h}{hh}"),
+        (0, h, m) => format!("{h}{hh} {m}{mm}"),
+        (d, 0, _) => format!("{d}{dd}"),
+        (d, h, _) => format!("{d}{dd} {h}{hh}"),
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DayStore {
     pub todos: Vec<Todo>,
+    pub alarms: Vec<Alarm>,
     /// The day the water count and daily ticks belong to, as YYYY-MM-DD.
     pub date: String,
     pub water: u8,
@@ -144,6 +204,7 @@ pub struct DayStore {
 }
 
 pub const MAX_TODOS: usize = 40;
+pub const MAX_ALARMS: usize = 20;
 
 impl DayStore {
     pub fn load(dir: &Path) -> Self {
@@ -152,6 +213,12 @@ impl DayStore {
         s.todos.truncate(MAX_TODOS);
         for t in &mut s.todos {
             t.title = clean_title(&t.title);
+        }
+        s.alarms.truncate(MAX_ALARMS);
+        for a in &mut s.alarms {
+            a.at = a.at.rem_euclid(1440);
+            a.days &= EVERY_DAY;
+            a.label = clean_title(&a.label);
         }
         s.path = path;
         s
@@ -389,6 +456,23 @@ pub fn weather_word(code: u16, en: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alarms_know_their_day() {
+        let a = |at, days| Alarm { id: 1, at, days, on: true, ..Default::default() };
+        // Day 7 is a Monday; 10:00 on it.
+        let mon = 7 * 1440 + 600;
+        assert_eq!(a(420, 0).next(mon), 8 * 1440 + 420, "once: tomorrow at 7");
+        assert_eq!(a(700, 0).next(mon), 7 * 1440 + 700, "once: later today");
+        assert_eq!(a(600, 0).next(mon), 8 * 1440 + 600, "not the minute that runs now");
+        assert_eq!(a(420, 0b100).next(mon), 9 * 1440 + 420, "Wednesday");
+        assert_eq!(a(420, 1).next(mon), 14 * 1440 + 420, "next Monday");
+        assert_eq!(a(600, WORKDAYS).rang(mon - 5, mon), Some(mon));
+        assert_eq!(a(600, 0x60).rang(mon - 1000, mon), None);
+        assert_eq!(a(1439, 0).rang(7 * 1440 - 3, 7 * 1440 + 2), Some(7 * 1440 - 1), "over midnight");
+        assert_eq!((days_text(0, true), days_text(WORKDAYS, false), days_text(0b10_0010, true)), ("Once".into(), "Sen–Jum".into(), "Tue, Sat".into()));
+        assert_eq!((span(440, true), span(60, false), span(1500, true)), ("7h 20m".into(), "1j".into(), "1d 1h".into()));
+    }
 
     #[test]
     fn calendar_and_moon() {

@@ -1,6 +1,6 @@
 [package]
 name = "wisp"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 description = "A light Dynamic Island for Windows with media, lyrics, phone transfer, voice typing and AI agent quota"
 license = "MIT"

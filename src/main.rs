@@ -21,6 +21,7 @@ mod platform;
 mod png;
 mod preview;
 mod pulse;
+mod sound;
 mod text;
 mod theme;
 mod transfer;

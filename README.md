@@ -51,17 +51,18 @@ When several things happen at once, Wisp picks the one you need to read and keep
 
 | Feature | What you get |
 |---|---|
-| **Music** | Covers and synced lyrics for any player that uses Windows media controls. Translate line by line, nudge the timing per song, drag to seek, switch between players. |
+| **Music** | Covers and synced lyrics for any player that uses Windows media controls. Lyrics are matched by the length of the recording, so a music video gets its own. Still off? Click the line you hear. Translate line by line, drag to seek, switch between players. |
 | **Clipboard** | The last 40 texts, links, colours, pictures and files. Press <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>V</kbd> in any app, type to search, press Enter to paste. Pin what you reuse. |
 | **Shelf** | Drag files or text onto the island and drag them out again in another app. |
 | **Downloads** | Name, size and speed while your browser downloads to the Downloads folder. Click the finished message to find the file. |
 | **Today** | Daylight left, the next 8 hours of weather, air quality, a month calendar with the moon, up to 3 world clocks, to-dos with reminders, and a water counter. |
 | **Voice typing** | Press a shortcut, talk, and the text is typed into the window you are using. Speech is recognised on your PC with whisper.cpp. |
 | **Phone transfer** | Scan a QR code to send files and notes both ways over Wi-Fi. Nothing to install on the phone. No Wi-Fi? Wisp can start a hotspot. |
+| **Alarms** | Once, on workdays or on any days you pick, with a name. They ring over full-screen apps, with snooze and three sounds. The PC must be awake. |
 | **Focus timer** | Any length from 1 to 180 minutes: scroll, type a number or pick a preset. Breaks and rounds can follow each other by themselves. |
 | **System** | CPU, memory, disk, network speed, ping and battery. Set the volume, switch sound output, mute the mic, take a screenshot, lock or sleep. |
 | **Windows notifications** | Shows the banners of your other apps in the island and its inbox. Off until you turn it on. |
-| **HUD and privacy** | Volume, brightness, charging and new audio devices, plus a dot whenever an app uses the microphone or camera. |
+| **HUD and privacy** | Volume, brightness, the charger and new audio devices, plus a dot whenever an app uses the microphone or camera. |
 
 ## Built for coding agents
 
@@ -124,6 +125,7 @@ Pill or notch, 8 colours, 4 sizes, any monitor, English or Indonesian. Wisp can 
 | <kbd>↑</kbd> <kbd>↓</kbd> | Move between sections, or through the clipboard |
 | <kbd>Tab</kbd>, then <kbd>Enter</kbd> | Choose and press a button |
 | <kbd>Space</kbd> / <kbd>←</kbd> <kbd>→</kbd> | Pause / skip 5 seconds in the music panel |
+| <kbd>←</kbd> <kbd>→</kbd> | Previous or next city in Today, 5 minutes in the timer and alarm |
 | <kbd>Esc</kbd> | Close the panel, or cancel voice typing |
 
 <details>
@@ -149,7 +151,7 @@ wisp --uninstall             remove the installed copy
 
 ## Light by design
 
-Measured with 0.5.0 on a Windows 11 laptop with a 165 Hz screen. The same script runs on every build.
+Measured with 0.6.0 on a Windows 11 laptop with a 165 Hz screen. The same script runs on every build.
 
 | What | Measured |
 |---|---|

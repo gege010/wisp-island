@@ -137,6 +137,25 @@ pub fn battery() -> Option<(u8, bool)> {
     }
 }
 
+/// What the built-in screen is set to in percent, on battery and on power.
+/// None without such a screen, or when its driver does not say.
+pub fn panel_brightness() -> Option<(u8, u8)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+    unsafe {
+        let h = CreateFileW(super::util::wide(r"\\.\LCD").as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+        if h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // Which of the two counts, then the level on power and on battery.
+        let (mut out, mut n) = ([0u8; 256], 0u32);
+        let ok = windows_sys::Win32::System::IO::DeviceIoControl(h, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, std::ptr::null(), 0, out.as_mut_ptr().cast(), out.len() as u32, &mut n, std::ptr::null_mut());
+        CloseHandle(h);
+        (ok != 0 && n >= 3).then_some((out[2], out[1]))
+    }
+}
+
 /// Free and whole size of the Windows disk, in GB.
 pub fn disk() -> (f32, f32) {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;

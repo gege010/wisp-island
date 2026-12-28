@@ -10,6 +10,7 @@ mod notify;
 mod setup;
 mod selftest;
 mod shell;
+mod sound;
 mod surface;
 mod system;
 pub(crate) mod util;
@@ -58,6 +59,9 @@ const APP_QUIT: u32 = WM_APP + 13;
 const APP_AGENTS: u32 = WM_APP + 14;
 const APP_BANNERS: u32 = WM_APP + 15;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Power settings Windows reports to the window.
+const GUID_BRIGHTNESS: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x8ffee2c6_2d01_46be_adb9_398addc5b4ff);
+const GUID_DISPLAY_STATE: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
 const TIMER_TICK: usize = 1;
 const TIMER_SLOW: usize = 2;
 const TIMER_SELFTEST: usize = 3;
@@ -151,7 +155,7 @@ enum Job {
     Clip(Option<(crate::clip::What, (u32, u32, Vec<u8>))>, String),
     /// The previous app did not take what was picked from the history.
     NotPasted,
-    Weather(Option<crate::day::Weather>),
+    Weather(&'static str, Option<crate::day::Weather>),
 }
 
 /// Something that must run after the app borrow is released, because it
@@ -208,7 +212,12 @@ struct App {
     jobs: Arc<Mutex<Vec<Job>>>,
     track_key: String,
     was_low: [bool; 3],
-    brightness_seen: bool,
+    dimmer: Dimmer,
+    sound: sound::Player,
+    /// The charger is connected, as last shown.
+    plugged: Option<bool>,
+    /// The song and length lyrics were last looked up for.
+    lyrics_asked: (String, f64),
     last_stats: f64,
     selftest: Option<selftest::SelfTest>,
     morph_box: (f32, f32),
@@ -228,11 +237,11 @@ struct App {
     /// Something large was closed; give its memory back at the next quiet moment.
     trim: bool,
     day: crate::day::DayStore,
-    last_minute: i32,
     water_at: f64,
     eye_at: f64,
     weather_at: f64,
     weather_missed: u32,
+    weather_seen: Vec<(&'static str, crate::day::Weather, f64)>,
     update_asset: Option<String>,
     /// Tries left to read a clipboard that another program still holds.
     clip_tries: u8,
@@ -425,7 +434,10 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         jobs: Arc::new(Mutex::new(Vec::new())),
         track_key: String::new(),
         was_low: [false; 3],
-        brightness_seen: false,
+        dimmer: Default::default(),
+        sound: Default::default(),
+        plugged: system::battery().map(|b| b.1),
+        lyrics_asked: Default::default(),
         last_stats: -10.0,
         selftest: selftest::SelfTest::from_env(),
         morph_box: (0.0, 0.0),
@@ -438,11 +450,11 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         down: None,
         win_down: None,
         day: crate::day::DayStore::load(&dir),
-        last_minute: -1,
         water_at: 0.0,
         eye_at: 0.0,
         weather_at: -10_000.0,
         weather_missed: 0,
+        weather_seen: Vec::new(),
         update_asset: None,
         clip_tries: 0,
         banners: Default::default(),
@@ -456,8 +468,8 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     APP.with(|a| *a.borrow_mut() = Some(app));
     unsafe {
         // Brightness changes arrive as a power setting notification.
-        const GUID_BRIGHTNESS: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x8ffee2c6_2d01_46be_adb9_398addc5b4ff);
         RegisterPowerSettingNotification(hwnd as HANDLE, &GUID_BRIGHTNESS, DEVICE_NOTIFY_WINDOW_HANDLE);
+        RegisterPowerSettingNotification(hwnd as HANDLE, &GUID_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
         RegisterHotKey(hwnd, HOTKEY_TOGGLE, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x57 /* W */);
         SetTimer(hwnd, TIMER_SLOW, 2000, None);
         if std::env::var_os("WISP_SELFTEST").is_some() {
@@ -478,6 +490,7 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         a.island.stats.battery = system::battery();
         a.cpu.sample();
         a.update_clock();
+        a.island.alarms = a.day.alarms.clone();
         a.refresh_day();
         a.water_at = clock();
         a.eye_at = clock();
@@ -934,11 +947,14 @@ impl App {
         }
     }
 
-    /// The timer's sound, the one Windows uses for messages.
+    /// Starts and stops the sounds of the timer and the alarm.
     fn chime(&mut self) {
+        let tone = &self.island.cfg.tone;
+        self.sound.alarm(self.island.ringing.is_some(), tone);
         if std::mem::take(&mut self.island.chime) {
-            unsafe { windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK) };
+            self.sound.once(tone);
         }
+        self.sound.tidy();
     }
 
     /// The topmost hit area at a point.
@@ -1106,6 +1122,15 @@ impl App {
         });
     }
 
+    /// Windows is changing the brightness by itself: do not show that.
+    fn screen_changes_itself(&mut self) {
+        self.dimmer.quiet(clock());
+        if matches!(self.island.hud, Some((Hud::Brightness { .. }, _))) {
+            self.island.hud = None;
+            self.dirty = true;
+        }
+    }
+
     fn on_media(&mut self) {
         let (snap, cover) = self.media.take();
         let now = clock();
@@ -1125,10 +1150,13 @@ impl App {
             m.duration = s.duration;
             m.can_seek = s.can_seek;
             m.set_playing(s.playing, now);
+            m.set_rate(s.rate, now);
             m.sync_position(s.position, now, fresh);
             if s.track_changed {
                 m.hold_until = 0.0;
                 self.load_lyrics();
+            } else {
+                self.refit_lyrics();
             }
         }
         // The last song's cover stays until this one's arrives or is known to
@@ -1161,37 +1189,77 @@ impl App {
     }
 
     fn load_lyrics(&mut self) {
-        let (title, artist, album, dur) = (self.island.media.title.clone(), self.island.media.artist.clone(), self.island.media.album.clone(), self.island.media.duration);
+        let (title, artist) = (self.island.media.title.clone(), self.island.media.artist.clone());
         let key = format!("{title}\u{1}{artist}");
         self.track_key = key.clone();
         self.island.lyrics = Lyrics { key: key.clone(), offset: self.lyric_store.offset(&title, &artist), ..Default::default() };
         if !self.island.cfg.lyrics || title.is_empty() {
             return;
         }
+        self.lyrics_asked = (key.clone(), 0.0);
         if let Some(c) = self.lyric_store.cached(&title, &artist) {
+            if c.is_empty() {
+                // Looked for a short while ago.
+                self.lyrics_asked.1 = self.island.media.duration;
+            }
             self.apply_lyrics(&key, c);
             return;
         }
         self.island.lyrics.loading = true;
+        self.find_lyrics();
+    }
+
+    /// Looks the song up online, once per song and length.
+    fn find_lyrics(&mut self) {
+        let m = &self.island.media;
+        let (title, artist, album, dur) = (m.title.clone(), m.artist.clone(), m.album.clone(), m.duration);
+        let key = self.track_key.clone();
+        self.lyrics_asked = (key.clone(), dur);
         self.spawn(move || {
             let cands = crate::lyrics::search(&title, &artist, &album, dur);
             Job::Lyrics { key, cands }
         });
     }
 
+    /// Browsers tell the length of a video after its title, and until then
+    /// the length of the last one. Lyrics chosen by the wrong length belong to
+    /// another version, so the choice is made again.
+    fn refit_lyrics(&mut self) {
+        let dur = self.island.media.duration;
+        let l = &self.island.lyrics;
+        if l.loading || dur <= 0.0 || !self.island.cfg.lyrics || self.island.media.title.is_empty() || l.candidates.get(l.chosen).is_some_and(|c| c.fits(dur)) {
+            return;
+        }
+        let best = crate::lyrics::rank(l.candidates.clone(), &self.island.media.title, &self.island.media.artist, dur);
+        if best.first().is_some_and(|c| c.fits(dur)) {
+            return self.apply_lyrics(&self.track_key.clone(), best);
+        }
+        // An advertisement is not the song: too short to ask for.
+        if dur >= 45.0 && (self.lyrics_asked.0 != self.track_key || (self.lyrics_asked.1 - dur).abs() > 2.0) {
+            self.find_lyrics();
+        }
+    }
+
     fn apply_lyrics(&mut self, key: &str, cands: Vec<crate::lyrics::Candidate>) {
         if key != self.track_key {
             return;
         }
+        let m = &self.island.media;
+        let cands = crate::lyrics::rank(cands, &m.title, &m.artist, m.duration);
         let l = &mut self.island.lyrics;
         l.loading = false;
         l.missing = cands.is_empty();
-        l.lines = cands.first().map(|c| crate::lyrics::parse_lrc(&c.lrc)).unwrap_or_default();
+        let same = !l.lines.is_empty() && l.candidates.get(l.chosen).map(|c| &c.lrc) == cands.first().map(|c| &c.lrc);
         l.candidates = cands;
         l.chosen = 0;
-        if self.island.cfg.translate && !self.island.lyrics.lines.is_empty() {
-            self.request_translation();
+        if !same {
+            l.lines = l.candidates.first().map(|c| crate::lyrics::parse_lrc(&c.lrc)).unwrap_or_default();
+            l.translated.clear();
+            if self.island.cfg.translate && !self.island.lyrics.lines.is_empty() {
+                self.request_translation();
+            }
         }
+        self.refit_lyrics();
     }
 
     fn request_translation(&mut self) {
@@ -1216,6 +1284,8 @@ impl App {
             match j {
                 Job::Lyrics { key, cands } => {
                     let (t, a) = (self.island.media.title.clone(), self.island.media.artist.clone());
+                    // A second look that failed must not lose what is there.
+                    let cands = if cands.is_empty() && key == self.track_key { std::mem::take(&mut self.island.lyrics.candidates) } else { cands };
                     if key == self.track_key {
                         self.lyric_store.save(&t, &a, &cands);
                     }
@@ -1317,7 +1387,15 @@ impl App {
                         Err(e) => self.island.answer(ToastKind::Warn, "Hotspot", &e),
                     }
                 }
-                Job::Weather(w) => {
+                Job::Weather(city, w) => {
+                    if let Some(w) = w {
+                        self.weather_seen.retain(|(k, _, _)| *k != city);
+                        self.weather_seen.push((city, w, clock()));
+                    }
+                    // The person went on to another city meanwhile.
+                    if city != self.island.cfg.city {
+                        continue;
+                    }
                     if w.is_some() {
                         self.island.day.weather = w;
                     } else {
@@ -1549,6 +1627,12 @@ impl App {
                     let (t, a) = (self.island.media.title.clone(), self.island.media.artist.clone());
                     self.lyric_store.set_offset(&t, &a, o);
                 }
+                Effect::City => self.city_changed(),
+                Effect::AlarmSave => self.save_alarms(),
+                Effect::SaveLyricChoice => {
+                    let m = &self.island.media;
+                    self.lyric_store.save(&m.title, &m.artist, &self.island.lyrics.candidates);
+                }
                 Effect::Translate => self.request_translation(),
                 Effect::PulseSync(i) => {
                     if i == crate::live::CLAUDE {
@@ -1737,14 +1821,18 @@ impl App {
     fn minute_tick(&mut self) -> bool {
         let t = util::local_time();
         let now_min = t.wHour as i32 * 60 + t.wMinute as i32;
-        if now_min == self.last_minute {
+        let wall = util::st_minutes(&t);
+        let last = self.island.wall;
+        if wall == last {
             return false;
         }
-        let first = self.last_minute < 0;
+        let first = last == 0;
         // After sleep several minutes have passed; none of their reminders
-        // may be lost.
-        let since = if now_min > self.last_minute { self.last_minute + 1 } else { 0 };
-        self.last_minute = now_min;
+        // may be lost. A clock set back must not repeat them.
+        let since = if wall < last { i32::MAX } else { (now_min as i64 + 1 - (wall - last)).max(0) as i32 };
+        if self.island.clock_minute(wall) {
+            self.save_alarms();
+        }
         self.update_clock();
         self.refresh_day();
         if first {
@@ -1776,6 +1864,26 @@ impl App {
         true
     }
 
+    fn save_alarms(&mut self) {
+        self.day.alarms = self.island.alarms.clone();
+        self.day.save();
+        self.refresh_window();
+    }
+
+    /// Another city: what was fetched for it a moment ago is still good, so
+    /// going back and forth is instant.
+    fn city_changed(&mut self) {
+        self.refresh_day();
+        self.island.day.weather = None;
+        match self.weather_seen.iter().find(|(k, _, at)| *k == self.island.cfg.city && clock() - at < 30.0 * 60.0) {
+            Some((_, w, at)) => {
+                self.island.day.weather = Some(*w);
+                self.weather_at = *at;
+            }
+            None => self.fetch_weather(),
+        }
+    }
+
     fn fetch_weather(&mut self) {
         if !self.island.cfg.weather {
             return;
@@ -1790,7 +1898,7 @@ impl App {
             if let (Some(w), Some(air)) = (&mut w, air) {
                 w.air = get(&air).and_then(|v| crate::day::parse_air(&v));
             }
-            Job::Weather(w)
+            Job::Weather(city.key, w)
         });
     }
 
@@ -2028,6 +2136,7 @@ impl App {
                 self.island.clip_at = 0;
                 self.island.scroll = 0;
             }
+            Tab::Focus if self.island.alarm_page() => self.island.type_alarm(ch),
             Tab::Focus => match ch.to_digit(10) {
                 Some(d) => {
                     self.island.type_minutes(d);
@@ -2086,6 +2195,9 @@ impl App {
             VK_RETURN if clip => Action::ClipUse(chosen()?),
             VK_DELETE if clip => Action::ClipDelete(chosen()?),
             VK_LEFT | VK_RIGHT if self.island.tab == Tab::Today && self.island.day_page == 1 => Action::MonthStep(if k == VK_RIGHT { 1 } else { -1 }),
+            VK_LEFT | VK_RIGHT if self.island.tab == Tab::Today => Action::CityStep(if k == VK_RIGHT { 1 } else { -1 }),
+            VK_LEFT | VK_RIGHT if self.island.alarm_page() => Action::AlarmStep(if k == VK_RIGHT { 5 } else { -5 }),
+            VK_RETURN if self.island.alarm_page() && self.island.focus_at.is_none() => Action::AlarmAdd,
             VK_LEFT | VK_RIGHT if self.island.tab == Tab::Focus => Action::FocusStep(if k == VK_RIGHT { 5 } else { -5 }),
             VK_TAB => {
                 self.island.focus_at = next_focus(self.island.focus_at, self.hits.len(), shift);
@@ -2102,7 +2214,7 @@ impl App {
             VK_SPACE | VK_RETURN => match self.island.focus_at.and_then(|i| self.hits.get(i)) {
                 Some((_, a)) => a.clone(),
                 None if k == VK_SPACE && self.island.tab == Tab::Music => Action::PlayPause,
-                None if k == VK_SPACE && self.island.tab == Tab::Focus => Action::FocusStartPause,
+                None if k == VK_SPACE && self.island.tab == Tab::Focus && !self.island.alarm_page() => Action::FocusStartPause,
                 None => return None,
             },
             _ => return None,
@@ -2145,8 +2257,8 @@ impl App {
         if !self.visible {
             // Nothing draws a hidden island, but its banners and timers go on.
             self.island.tick(clock());
-            self.chime();
         }
+        self.chime();
         let mut dirty = self.minute_tick();
         self.update_monitor();
         self.note_front();
@@ -2160,8 +2272,8 @@ impl App {
         let front = system::front_state(&[self.hwnd, self.settings], &mon);
         let hide = front == system::Front::Fullscreen && self.island.cfg.hide_in_fullscreen && !self.island.expanded;
         self.island.hidden_fullscreen = hide;
-        let important = matches!(self.island.compact(), Compact::Voice | Compact::Toast);
-        dirty |= self.show(if self.away { self.island.compact() == Compact::Voice } else { !hide || important });
+        let important = matches!(self.island.compact(), Compact::Voice | Compact::Toast | Compact::Alarm);
+        dirty |= self.show(if self.away { matches!(self.island.compact(), Compact::Voice | Compact::Alarm) } else { !hide || important });
         let peek = self.manual_peek || (front == system::Front::Maximized && self.island.cfg.compact_when_maximized);
         if peek != self.island.peek {
             self.island.peek = peek;
@@ -2319,10 +2431,8 @@ impl App {
                     self.refresh_day();
                 } else {
                     self.island.cfg.city = k.to_string();
-                    self.island.day.weather = None;
                     self.save();
-                    self.refresh_day();
-                    self.fetch_weather();
+                    self.city_changed();
                 }
             }
             WinAction::Water(m) => {
@@ -2348,6 +2458,15 @@ impl App {
                     }
                 }
             },
+            WinAction::Tone(t) => {
+                self.island.cfg.tone = t.into();
+                self.island.chime = true;
+                self.save();
+            }
+            WinAction::Snooze(m) => {
+                self.island.cfg.snooze_minutes = m;
+                self.save();
+            }
             WinAction::TodoDaily => self.win.input_daily = !self.win.input_daily,
             WinAction::TodoAdd => self.add_typed_todo(),
             WinAction::TodoToggle(id) => {
@@ -2839,7 +2958,13 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
         }),
         APP_VOLUME => with_app(|a| {
             if let Some(v) = a.audio.take_volume() {
-                a.island.volume = Some((v.pct, v.muted));
+                let new = Some((v.pct, v.muted));
+                // Windows also reports a level that stayed the same, for
+                // example when an app starts to play.
+                let key = || [VK_VOLUME_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE].iter().any(|k| unsafe { GetAsyncKeyState(*k as i32) } < 0);
+                if a.island.volume.replace((v.pct, v.muted)) == new && !key() {
+                    return;
+                }
                 a.island.show_hud(Hud::Volume { pct: v.pct, muted: v.muted });
                 if a.island.cfg.hide_windows_osd && a.island.cfg.hud {
                     hide_native_osd();
@@ -2918,26 +3043,36 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             a.dirty = true;
         }),
         WM_POWERBROADCAST => with_app(|a| {
-            if w as u32 == PBT_APMPOWERSTATUSCHANGE {
-                let before = a.island.stats.battery;
-                let now = system::battery();
-                a.island.stats.battery = now;
-                if let (Some((p, c)), Some((_, was))) = (now, before) {
-                    if c != was {
-                        a.island.show_hud(Hud::Battery { pct: p, charging: c });
-                        a.dirty = true;
+            match w as u32 {
+                PBT_APMPOWERSTATUSCHANGE => {
+                    let now = system::battery();
+                    a.island.stats.battery = now;
+                    if let Some((pct, charging)) = now {
+                        // The charge itself changes all the time; only the
+                        // charger coming or going is news.
+                        if a.plugged.replace(charging).is_some_and(|was| was != charging) {
+                            a.screen_changes_itself();
+                            a.island.show_hud(Hud::Battery { pct, charging });
+                            a.dirty = true;
+                        }
                     }
                 }
-            } else if w as u32 == PBT_POWERSETTINGCHANGE {
-                let data = unsafe { &*(lp as *const POWERBROADCAST_SETTING) };
-                if data.DataLength >= 4 {
-                    let pct = unsafe { *(data.Data.as_ptr() as *const u32) }.min(100) as u8;
-                    if a.brightness_seen {
-                        a.island.show_hud(Hud::Brightness { pct });
-                        a.dirty = true;
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => a.screen_changes_itself(),
+                PBT_POWERSETTINGCHANGE => {
+                    let data = unsafe { &*(lp as *const POWERBROADCAST_SETTING) };
+                    let is = |g: &windows_sys::core::GUID| (g.data1, g.data2, g.data3, g.data4) == (data.PowerSetting.data1, data.PowerSetting.data2, data.PowerSetting.data3, data.PowerSetting.data4);
+                    if is(&GUID_DISPLAY_STATE) {
+                        // Off, on or dimmed.
+                        a.screen_changes_itself();
+                    } else if is(&GUID_BRIGHTNESS) && data.DataLength >= 4 {
+                        let pct = unsafe { std::ptr::read_unaligned(data.Data.as_ptr() as *const u32) }.min(100) as u8;
+                        if a.dimmer.news(pct, system::panel_brightness(), clock()) {
+                            a.island.show_hud(Hud::Brightness { pct });
+                            a.dirty = true;
+                        }
                     }
-                    a.brightness_seen = true;
                 }
+                _ => {}
             }
         }),
         WM_DISPLAYCHANGE | WM_DPICHANGED => with_app(|a| {

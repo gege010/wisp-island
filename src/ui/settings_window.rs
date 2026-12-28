@@ -153,6 +153,8 @@ pub enum WinAction {
     CityMode(bool),
     Water(u32),
     Eye(u32),
+    Tone(&'static str),
+    Snooze(u32),
     TodoAdd,
     TodoDaily,
     TodoToggle(u64),
@@ -543,7 +545,7 @@ fn sidebar(ui: &mut Ui, cfg: &Settings, st: &WinState) {
         (Page::Island, Icon::Bell, l(en, "What shows", "Yang tampil")),
         (Page::Music, Icon::Music, l(en, "Music", "Musik")),
         (Page::Clipboard, Icon::Clip, "Clipboard"),
-        (Page::Focus, Icon::Timer, l(en, "Focus timer", "Timer fokus")),
+        (Page::Focus, Icon::Timer, l(en, "Timer and alarm", "Timer dan alarm")),
         (Page::Today, Icon::Calendar, l(en, "Today", "Hari ini")),
         (Page::Todo, Icon::Check, l(en, "To-do", "Tugas")),
         (Page::Phone, Icon::Phone, l(en, "Shelf and phone", "Rak dan HP")),
@@ -611,7 +613,7 @@ fn clipboard(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
 
 fn focus(ui: &mut Ui, c: &Settings, x: f32, w: f32) {
     let (en, p) = (c.en(), ui.p);
-    ui.heading(l(en, "Focus timer", "Timer fokus"), l(en, "Work in rounds with a break after each one.", "Kerja per ronde dengan istirahat di antaranya."), x);
+    ui.heading(l(en, "Timer and alarm", "Timer dan alarm"), l(en, "Work in rounds, and be called at the right time.", "Kerja per ronde, dan diingatkan tepat waktu."), x);
     let unit = l(en, "min", "mnt");
     let set = |m: u32| WinAction::Do(Action::FocusMinutes(m));
     let presets = [(15, "15"), (25, "25"), (45, "45"), (60, "60"), (90, "90")];
@@ -622,9 +624,15 @@ fn focus(ui: &mut Ui, c: &Settings, x: f32, w: f32) {
     ]);
     let y = ui.group(x, y + 12.0, w, vec![
         toggle(l(en, "Continue by itself", "Lanjut otomatis"), l(en, "The break starts after the focus, the next round after the break", "Istirahat dimulai setelah fokus, ronde berikutnya setelah istirahat"), c.focus_auto, Setting::FocusAuto),
-        toggle(l(en, "Sound at the end", "Suara saat selesai"), l(en, "The message sound of Windows", "Suara pesan bawaan Windows"), c.focus_sound, Setting::FocusSound),
+        toggle(l(en, "Sound when the timer ends", "Bunyi saat timer selesai"), l(en, "An alarm always makes a sound", "Alarm selalu berbunyi"), c.focus_sound, Setting::FocusSound),
     ]);
-    ui.paragraph(l(en, "In the island, scroll over the timer or type a number to set any length. While music plays, the timer waits in a bubble beside it and takes over for its last minute.", "Di island, gulir di atas timer atau ketik angka untuk mengatur durasi. Saat musik diputar, timer menunggu di gelembung sampingnya dan mengambil alih di menit terakhir."), x + 4.0, y + 18.0, w - 8.0, 12.0, p.muted);
+    let tones = crate::sound::TONES.map(|(k, e, i)| (k, if en { e } else { i }));
+    let tone = tones.iter().map(|t| t.0).find(|t| *t == c.tone).unwrap_or("chime");
+    let y = ui.group(x, y + 12.0, w, vec![
+        row(l(en, "Sound", "Nada"), l(en, "Press one to hear it", "Tekan untuk mendengarnya"), pick(270.0, &tones, tone, WinAction::Tone)),
+        row(l(en, "Snooze", "Tunda alarm"), l(en, "How long an alarm waits before it rings again", "Jeda sebelum alarm berbunyi lagi"), pick(230.0, &[(5, "5"), (10, "10"), (15, "15")], c.snooze_minutes, WinAction::Snooze)),
+    ]);
+    ui.paragraph(l(en, "Set alarms in the island: open the timer and choose Alarm. They ring while this PC is awake, also over a fullscreen app.", "Atur alarm di island: buka timer lalu pilih Alarm. Alarm berbunyi selama PC menyala, juga di atas aplikasi layar penuh."), x + 4.0, y + 18.0, w - 8.0, 12.0, p.muted);
 }
 
 fn look(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
