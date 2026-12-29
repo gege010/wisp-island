@@ -56,6 +56,7 @@ pub enum Icon {
     Clip,
     Tray,
     Search,
+    Place,
     Link,
     Image,
     Wind,
@@ -97,6 +98,19 @@ pub fn draw(c: &mut Canvas, icon: Icon, cx: f32, cy: f32, size: f32, col: Color)
             c.line(&[p(2.0, 9.0), p(2.0, 13.4), p(14.0, 13.4), p(14.0, 9.0)], w, col);
             c.line(&[p(8.0, 2.0), p(8.0, 9.6)], w, col);
             c.line(&[p(4.8, 6.6), p(8.0, 9.8), p(11.2, 6.6)], w, col);
+        }
+        Icon::Place => {
+            c.path_stroke(|pb| {
+                let (t, l, r, b) = (p(8.0, 1.8), p(3.4, 6.4), p(12.6, 6.4), p(8.0, 14.4));
+                pb.move_to(b.0, b.1);
+                pb.cubic_to(p(5.2, 0.0).0, p(0.0, 11.4).1, l.0, p(0.0, 9.0).1, l.0, l.1);
+                pb.cubic_to(l.0, p(0.0, 3.8).1, p(5.4, 0.0).0, t.1, t.0, t.1);
+                pb.cubic_to(p(10.6, 0.0).0, t.1, r.0, p(0.0, 3.8).1, r.0, r.1);
+                pb.cubic_to(r.0, p(0.0, 9.0).1, p(10.8, 0.0).0, p(0.0, 11.4).1, b.0, b.1);
+                pb.close();
+            }, w, col);
+            let m = p(8.0, 6.4);
+            c.circle(m.0, m.1, 1.7 * u, col);
         }
         Icon::Search => {
             let m = p(7.0, 7.0);

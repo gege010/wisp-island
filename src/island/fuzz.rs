@@ -166,7 +166,12 @@ fn shake(m: &mut Island, d: &mut Dice) {
             m.volume = d.coin().then(|| (d.roll(101) as u8, d.coin()));
             m.media.players = d.roll(5);
             m.cfg.ink = crate::theme::INKS[d.roll(crate::theme::INKS.len())].key.into();
-            m.agents = (0..d.roll(3)).map(|i| crate::live::Session { slot: i, id: d.word(), name: d.word(), busy: d.coin(), since: 0 }).collect();
+            m.agents = (0..d.roll(3)).map(|i| crate::live::Session { slot: i, id: d.word(), name: d.word(), busy: d.coin(), waiting: d.coin(), pid: 0, since: 0 }).collect();
+            m.done = m.agents.iter().filter(|_| d.coin()).map(|s| (s.id.clone(), 90)).collect();
+            m.agent_page = d.roll(2) as u8;
+            if let Some(s) = m.agents.first().cloned() {
+                m.agent_news(&s, d.coin().then_some(500_000));
+            }
             m.app_banner(&d.word(), &d.word(), &d.word(), None);
         }
         19 => {

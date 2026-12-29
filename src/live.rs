@@ -26,6 +26,10 @@ pub struct Session {
     /// The session's title, or its folder.
     pub name: String,
     pub busy: bool,
+    /// It asked something and cannot go on without the person.
+    pub waiting: bool,
+    /// Its process, or 0 when only a log tells about it.
+    pub pid: u32,
     /// Unix seconds when the state last changed.
     pub since: u64,
 }
@@ -59,7 +63,7 @@ fn claude_session(v: &Value, alive: &dyn Fn(u32) -> bool) -> Option<Session> {
     }
     let name = if s("name").is_empty() { folder_name(s("cwd")) } else { s("name").chars().take(60).collect() };
     let at = ["statusUpdatedAt", "updatedAt", "startedAt"].iter().find_map(|k| v.get(*k).and_then(Value::as_u64)).unwrap_or(0);
-    Some(Session { slot: CLAUDE, id: s("sessionId").to_string(), name, busy: s("status") == "busy", since: at / 1000 })
+    Some(Session { slot: CLAUDE, id: s("sessionId").to_string(), name, busy: s("status") == "busy", waiting: s("status") == "waiting", pid: v.get("pid")?.as_u64()? as u32, since: at / 1000 })
 }
 
 /// One Codex session log, parsed again only when it has grown.
@@ -93,7 +97,7 @@ impl Watcher {
         let mut sessions = claude(h, alive);
         let codex_quota = self.codex(h, &mut sessions);
         // Working sessions first, then the most recent.
-        sessions.sort_by_key(|s| (!s.busy, std::cmp::Reverse(s.since)));
+        sessions.sort_by_key(|s| (!s.waiting, !s.busy, std::cmp::Reverse(s.since)));
         Report { sessions, codex_quota }
     }
 
@@ -205,7 +209,7 @@ fn codex_parse(first: &str, tail: &str, modified: u64) -> (Option<Session>, Opti
             return None;
         }
         let id = p.get("id").and_then(Value::as_str)?.to_string();
-        Some(Session { slot: CODEX, id, name: folder_name(p.get("cwd").and_then(Value::as_str).unwrap_or("")), busy: busy.unwrap_or(true), since: modified })
+        Some(Session { slot: CODEX, id, name: folder_name(p.get("cwd").and_then(Value::as_str).unwrap_or("")), busy: busy.unwrap_or(true), waiting: false, pid: 0, since: modified })
     });
     (session, quota, sure)
 }

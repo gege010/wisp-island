@@ -190,16 +190,43 @@ fn bubble(ui: &mut Ui, m: &Island, b: &Bubble, right: bool, x: f32, y: f32, w: f
             icons::draw(ui.c, icon, cx, cy, 12.0, a(col));
         }
         Compact::Agent => {
-            let slot = m.agents.iter().find(|s| s.busy).map_or(crate::live::CLAUDE, |s| s.slot);
+            // The most urgent session stands for all of them.
+            let rows = m.agent_rows();
+            let (slot, state) = rows.first().map_or((crate::live::CLAUDE, AgentState::Idle), |(s, st)| (s.slot, *st));
             let (icon, col) = look(if slot == crate::live::CODEX { ToastKind::Codex } else { ToastKind::Claude });
             icons::draw(ui.c, icon, cx, cy, 16.0, a(col));
-            ui.c.circle(cx + r * 0.62, cy + r * 0.62, 4.6, a(ink.pill));
-            ui.c.circle(cx + r * 0.62, cy + r * 0.62, 3.0, a(MINT));
+            let (bx, by) = (cx + r * 0.62, cy + r * 0.62);
+            match state {
+                AgentState::Waiting => {
+                    ui.c.circle(bx, by, 7.6, a(ink.pill));
+                    ui.c.circle(bx, by, 6.0, a(AMBER));
+                    ui.c.text("?", bx - 6.0, by, 12.0, 9.5, Weight::Heavy, a((24, 18, 6, 255)), Align::Center);
+                }
+                AgentState::Done(_) => {
+                    let n = rows.iter().filter(|(_, st)| matches!(st, AgentState::Done(_))).count();
+                    ui.c.circle(bx, by, 7.6, a(ink.pill));
+                    ui.c.circle(bx, by, 6.0, a(MINT));
+                    if n > 1 {
+                        ui.c.text(&n.min(9).to_string(), bx - 6.0, by, 12.0, 9.0, Weight::Heavy, a((8, 28, 20, 255)), Align::Center);
+                    } else {
+                        icons::draw(ui.c, Icon::Check, bx, by, 7.5, a((8, 28, 20, 255)));
+                    }
+                }
+                _ => {
+                    ui.c.circle(bx, by, 4.6, a(ink.pill));
+                    ui.c.circle(bx, by, 3.0, a(BLUE));
+                }
+            }
         }
         _ => icons::draw(ui.c, Icon::Copy, cx, cy, 14.0, a(MINT)),
     }
     if let Some(t) = b.what.tab().filter(|_| b.grow.target > 0.0) {
-        ui.hit(cx - r - 2.0, cy - r - 2.0, d + 4.0, d + 4.0, Action::Tab(t));
+        let act = match b.what {
+            Compact::Agent => m.agent_click(),
+            Compact::Watch => Action::AgentPage(1),
+            _ => Action::Tab(t),
+        };
+        ui.hit(cx - r - 2.0, cy - r - 2.0, d + 4.0, d + 4.0, act);
     }
 }
 

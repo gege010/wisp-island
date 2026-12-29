@@ -32,6 +32,41 @@ pub fn tray_add(hwnd: HWND, msg: u32, tip: &str) {
     }
 }
 
+fn tray_change(hwnd: HWND, change: impl FnOnce(&mut NOTIFYICONDATAW)) {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ID;
+        change(&mut nid);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+/// Copies text into a fixed field and always leaves its closing zero.
+fn put(field: &mut [u16], text: &str) {
+    let room = field.len() - 1;
+    for (to, c) in field[..room].iter_mut().zip(text.encode_utf16()) {
+        *to = c;
+    }
+}
+
+pub fn tray_tip(hwnd: HWND, tip: &str) {
+    tray_change(hwnd, |n| {
+        n.uFlags = NIF_TIP;
+        put(&mut n.szTip, tip);
+    });
+}
+
+pub fn tray_balloon(hwnd: HWND, title: &str, text: &str) {
+    tray_change(hwnd, |n| {
+        n.uFlags = NIF_INFO;
+        n.dwInfoFlags = NIIF_USER | NIIF_NOSOUND;
+        put(&mut n.szInfoTitle, title);
+        put(&mut n.szInfo, text);
+    });
+}
+
 pub fn tray_remove(hwnd: HWND) {
     unsafe {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();

@@ -5,6 +5,7 @@ mod audio;
 mod clipboard;
 mod dragdrop;
 mod hotspot;
+mod locate;
 mod media;
 mod notify;
 mod setup;
@@ -48,6 +49,8 @@ const APP_VOLUME: u32 = WM_APP + 2;
 const APP_DEVICES: u32 = WM_APP + 3;
 const APP_INBOX: u32 = WM_APP + 4;
 const APP_TOGGLE: u32 = WM_APP + 5;
+/// Another start of Wisp: the island must be seen, never hidden.
+const APP_SHOW: u32 = WM_APP + 60;
 const APP_SETTINGS: u32 = WM_APP + 6;
 const APP_TRAY: u32 = WM_APP + 7;
 const APP_DOWNLOADS: u32 = WM_APP + 8;
@@ -67,6 +70,8 @@ const TIMER_SLOW: usize = 2;
 const TIMER_SELFTEST: usize = 3;
 /// Reads the clipboard a moment after it changed, when the app is done with it.
 const TIMER_CLIP: usize = 4;
+/// Searches the typed city once the person stops typing.
+const TIMER_CITY: usize = 5;
 /// Small motions (music dots, spinners) run at this many frames a second.
 const AMBIENT_FPS: f64 = 30.0;
 /// An agent that worked at least this long gets a banner when it is done.
@@ -88,6 +93,7 @@ fn trace(step: &str) {
 
 pub enum Signal {
     Toggle,
+    Show,
     Settings,
     Quit,
 }
@@ -110,6 +116,11 @@ fn instance_suffix() -> String {
     std::env::var("WISP_INSTANCE").map(|s| format!(".{s}")).unwrap_or_default()
 }
 
+fn taskbar_made() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
+}
+
 fn island_class() -> Vec<u16> {
     wide(&format!("{CLASS_ISLAND}{}", instance_suffix()))
 }
@@ -128,7 +139,7 @@ pub fn signal_running(s: Signal) -> bool {
     if h.is_null() {
         return false;
     }
-    post(h, match s { Signal::Toggle => APP_TOGGLE, Signal::Settings => APP_SETTINGS, Signal::Quit => APP_QUIT }, 0, 0);
+    post(h, match s { Signal::Toggle => APP_TOGGLE, Signal::Show => APP_SHOW, Signal::Settings => APP_SETTINGS, Signal::Quit => APP_QUIT }, 0, 0);
     true
 }
 
@@ -155,7 +166,11 @@ enum Job {
     Clip(Option<(crate::clip::What, (u32, u32, Vec<u8>))>, String),
     /// The previous app did not take what was picked from the history.
     NotPasted,
-    Weather(&'static str, Option<crate::day::Weather>),
+    Weather(String, Option<crate::day::Weather>),
+    /// The city search answered: what was typed, what was found.
+    Places(String, sw::Found),
+    /// Where this PC is, or what is in the way.
+    Located(Result<crate::day::Place, locate::Fault>),
 }
 
 /// Something that must run after the app borrow is released, because it
@@ -190,7 +205,15 @@ struct App {
     scale: f32,
     visible: bool,
     tracking: bool,
+    /// Sessions that were already waiting at the last look.
+    sessions_waiting: Vec<String>,
+    /// The windows of the sessions in `island.done`.
+    done_windows: Vec<(String, usize)>,
     manual_peek: bool,
+    /// The window in front at the last slow check.
+    seen_front: usize,
+    /// The person was told once how to bring a hidden island back.
+    told_hidden: bool,
     media: media::Media,
     audio: audio::Audio,
     voice: voice::Voice,
@@ -241,7 +264,7 @@ struct App {
     eye_at: f64,
     weather_at: f64,
     weather_missed: u32,
-    weather_seen: Vec<(&'static str, crate::day::Weather, f64)>,
+    weather_seen: Vec<(String, crate::day::Weather, f64)>,
     update_asset: Option<String>,
     /// Tries left to read a clipboard that another program still holds.
     clip_tries: u8,
@@ -333,7 +356,7 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
     trace("run_app");
     let Some(_instance) = shell::Instance::claim() else {
         trace("another instance is running");
-        signal_running(if open_settings { Signal::Settings } else { Signal::Toggle });
+        signal_running(if open_settings { Signal::Settings } else { Signal::Show });
         return Ok(());
     };
     unsafe {
@@ -424,7 +447,11 @@ pub fn run_app(dir: PathBuf, open_settings: bool, relaunch: bool) -> Result<(), 
         scale: 1.0,
         visible: false,
         tracking: false,
+        sessions_waiting: Vec::new(),
+        done_windows: Vec::new(),
         manual_peek: false,
+        seen_front: 0,
+        told_hidden: false,
         cpu: system::CpuMeter::default(),
         shelf,
         server: None,
@@ -818,8 +845,7 @@ impl App {
         if self.island.expanded && self.island.tab == Tab::Clip {
             self.island.expanded = false;
         } else {
-            self.away = false;
-            self.show(true);
+            self.bring_back();
             self.activate();
             self.island.open(Tab::Clip);
             self.island.clip_paste = self.last_front != 0;
@@ -887,10 +913,83 @@ impl App {
 
     /// Hides the island until it is asked for again, or brings it back.
     fn toggle_island(&mut self) {
-        let on = !self.visible;
-        self.away = !on;
-        self.show(on);
+        if self.visible && !self.manual_peek { self.hide_away() } else { self.bring_back() }
+    }
+
+    fn hide_away(&mut self) {
+        self.away = true;
+        self.island.expanded = false;
+        self.show(false);
+        self.note("hidden by the person");
+        let en = self.island.en();
+        shell::tray_tip(self.hwnd, l(en, "Wisp (hidden, click to show)", "Wisp (disembunyikan, klik untuk menampilkan)"));
+        // Said once: a press of the shortcut by accident looks like a fault.
+        if !std::mem::replace(&mut self.told_hidden, true) {
+            shell::tray_balloon(self.hwnd, l(en, "The island is hidden", "Island disembunyikan"), l(en, "Click this icon or press Alt+Shift+W to bring it back.", "Klik ikon ini atau tekan Alt+Shift+W untuk menampilkannya lagi."));
+        }
+    }
+
+    /// The whole island where it belongs, whatever happened to it.
+    fn bring_back(&mut self) {
+        if std::mem::take(&mut self.away) {
+            shell::tray_tip(self.hwnd, "Wisp");
+        }
+        self.manual_peek = false;
+        self.island.peek = false;
+        self.update_monitor();
+        self.show(true);
+        self.guard();
+        self.raise();
         self.dirty = true;
+    }
+
+    /// Puts the island above the other windows without taking the keyboard.
+    fn raise(&self) {
+        unsafe { SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER) };
+    }
+
+    /// Windows, a driver or another program can hide the window, take it out
+    /// of the topmost ones, move it or refuse a frame, all without a word.
+    /// Returns true when the island must be drawn again.
+    fn guard(&mut self) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let mut why = Vec::new();
+        unsafe {
+            if IsWindowVisible(self.hwnd) == 0 || IsIconic(self.hwnd) != 0 {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                why.push("hidden");
+            }
+            if GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
+                self.raise();
+                why.push("not on top");
+            }
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(self.hwnd, &mut r);
+            if (r.left, r.top) != self.frame_pos {
+                why.push("moved");
+            }
+        }
+        if self.surface.failed.take() {
+            why.push("not drawn");
+        }
+        if why.is_empty() {
+            return false;
+        }
+        self.note(&format!("repaired: {}", why.join(", ")));
+        true
+    }
+
+    /// One line in island.log, so a missing island can be explained later.
+    fn note(&self, what: &str) {
+        use std::io::Write;
+        let path = self.dir.join("island.log");
+        let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 16 * 1024);
+        let t = util::local_time();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).append(!fresh).truncate(fresh).open(path) {
+            let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {what}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        }
     }
 
     fn update_clock(&mut self) {
@@ -1387,13 +1486,35 @@ impl App {
                         Err(e) => self.island.answer(ToastKind::Warn, "Hotspot", &e),
                     }
                 }
+                Job::Places(q, found) => {
+                    if q == self.win.query.trim() {
+                        self.win.found = found;
+                        self.win.scroll = 0;
+                        self.refresh_window();
+                    }
+                }
+                Job::Located(r) => {
+                    self.win.locating = false;
+                    match r {
+                        Ok(p) => self.choose_place(p),
+                        Err(locate::Fault::Denied) => {
+                            util::shell_open("ms-settings:privacy-location");
+                            self.flash(l(en, "Location is off in Windows. Turn it on, or type your city", "Lokasi di Windows mati. Nyalakan, atau ketik kotamu"));
+                        }
+                        Err(locate::Fault::Unknown) => self.flash(l(en, "Windows could not tell where you are. Type your city", "Windows tidak tahu lokasimu. Ketik saja kotamu")),
+                    }
+                }
                 Job::Weather(city, w) => {
                     if let Some(w) = w {
                         self.weather_seen.retain(|(k, _, _)| *k != city);
-                        self.weather_seen.push((city, w, clock()));
+                        self.weather_seen.push((city.clone(), w, clock()));
+                        // The cities in use, and no more.
+                        if self.weather_seen.len() > crate::day::MAX_PLACES {
+                            self.weather_seen.remove(0);
+                        }
                     }
                     // The person went on to another city meanwhile.
-                    if city != self.island.cfg.city {
+                    if city != self.place().key {
                         continue;
                     }
                     if w.is_some() {
@@ -1478,7 +1599,6 @@ impl App {
         let Some(mut r) = self.live.lock().ok().and_then(|mut o| o.take()) else { return };
         self.sessions = r.sessions.clone();
         r.sessions.retain(|s| self.island.cfg.follows(s.slot));
-        let en = self.island.en();
         let now = crate::pulse::now();
         if let Some(q) = &r.codex_quota {
             if crate::pulse::store_newer(&self.dir, crate::live::CODEX, q) {
@@ -1492,15 +1612,28 @@ impl App {
                 (true, None) => self.working.push((s.id.clone(), if s.slot == crate::live::CLAUDE { s.since.min(now) } else { now })),
                 (false, Some(i)) => {
                     let (_, since) = self.working.swap_remove(i);
-                    if self.island.cfg.agent_done && now.saturating_sub(since) >= AGENT_DONE_AFTER {
-                        let title = format!("{} {}", crate::pulse::SOURCES[s.slot], l(en, "is done", "selesai"));
-                        let body = format!("{} · {}", s.name, crate::pulse::span_in(now - since, en));
-                        self.island.push_toast_to(ToastKind::of(crate::pulse::SOURCES[s.slot]), &title, &body, Some(Tab::Agent));
+                    let took = now.saturating_sub(since);
+                    if self.island.cfg.agent_done && !s.waiting && took >= AGENT_DONE_AFTER {
+                        let win = system::agent_window(s.pid).map_or(0, |h| h as usize);
+                        if !looking_at(win) {
+                            self.done_windows.retain(|(id, _)| *id != s.id);
+                            self.done_windows.push((s.id.clone(), win));
+                            self.island.agent_news(s, Some(took));
+                        }
                     }
                 }
                 _ => {}
             }
         }
+        for s in r.sessions.iter().filter(|s| s.waiting) {
+            let before = self.sessions_waiting.contains(&s.id);
+            if self.island.cfg.agent_done && !before && !looking_at(system::agent_window(s.pid).map_or(0, |h| h as usize)) {
+                self.island.agent_news(s, None);
+            }
+        }
+        self.sessions_waiting = r.sessions.iter().filter(|s| s.waiting).map(|s| s.id.clone()).collect();
+        // News is over once the agent works again or its session is closed.
+        self.island.done.retain(|(id, _)| r.sessions.iter().any(|s| s.id == *id && !s.busy && !s.waiting));
         // Forget sessions that were closed while working.
         self.working.retain(|(id, _)| r.sessions.iter().any(|s| s.id == *id));
         self.island.agents = r.sessions;
@@ -1665,6 +1798,13 @@ impl App {
                     }
                 }
                 Effect::Reveal(p) => util::reveal(&p),
+                Effect::AgentOpen(id) => {
+                    let pid = self.island.agents.iter().find(|s| s.id == id).map(|s| s.pid);
+                    match pid.and_then(system::agent_window) {
+                        Some(h) => system::bring_forward(h),
+                        None => self.island.answer(ToastKind::Warn, l(en, "Its window was not found", "Jendelanya tidak ditemukan"), l(en, "It may be closed or in the system tray", "Mungkin sudah ditutup atau ada di system tray")),
+                    }
+                }
                 Effect::RemoveShelfItem(id) => {
                     self.shelf.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                     self.sync_shelf();
@@ -1767,6 +1907,13 @@ impl App {
                     self.island.expanded = false;
                     post(self.hwnd, APP_SETTINGS, 0, 0);
                 }
+                Effect::CityEdit => {
+                    self.win.page = sw::Page::Today;
+                    self.win.world_mode = false;
+                    self.win.scroll = 0;
+                    self.island.expanded = false;
+                    post(self.hwnd, APP_SETTINGS, 0, 0);
+                }
                 Effect::Weather => self.fetch_weather(),
             }
         }
@@ -1782,8 +1929,8 @@ impl App {
         }
         let utc = util::utc_minutes();
         let mine = util::local_offset();
-        let c = crate::day::city(&self.island.cfg.city);
-        let off = util::zone_offset(c.tz).unwrap_or(c.std_offset);
+        let c = self.place();
+        let off = util::zone_offset(&c.tz).unwrap_or(c.std_offset);
         let ct = util::minutes_to_st(utc + off as i64);
         let h24 = self.island.cfg.clock_24h;
         let fmt = |st: &windows_sys::Win32::Foundation::SYSTEMTIME| {
@@ -1796,19 +1943,18 @@ impl App {
         let clocks = self
             .island
             .cfg
-            .world_clocks
+            .clocks
             .iter()
-            .map(|k| {
-                let w = crate::day::city(k);
-                let o = util::zone_offset(w.tz).unwrap_or(w.std_offset);
-                (w.name.to_string(), fmt(&util::minutes_to_st(utc + o as i64)), o - mine)
+            .map(|w| {
+                let o = util::zone_offset(&w.tz).unwrap_or(w.std_offset);
+                (w.name.clone(), fmt(&util::minutes_to_st(utc + o as i64)), o - mine)
             })
             .collect();
         let d = &mut self.island.day;
-        d.city = c.name.to_string();
+        d.city = c.name.clone();
         d.date = (ct.wYear as i32, ct.wMonth as u32, ct.wDay as u32);
         d.week_start = util::week_start();
-        d.sun = crate::day::sun_times(c, ct.wYear as i32, ct.wMonth as u32, ct.wDay as u32, off);
+        d.sun = crate::day::sun_times(&c, ct.wYear as i32, ct.wMonth as u32, ct.wDay as u32, off);
         d.now_min = ct.wHour as i32 * 60 + ct.wMinute as i32;
         d.clocks = clocks;
         d.water = self.day.water;
@@ -1875,7 +2021,7 @@ impl App {
     fn city_changed(&mut self) {
         self.refresh_day();
         self.island.day.weather = None;
-        match self.weather_seen.iter().find(|(k, _, at)| *k == self.island.cfg.city && clock() - at < 30.0 * 60.0) {
+        match self.weather_seen.iter().find(|(k, _, at)| *k == self.place().key && clock() - at < 30.0 * 60.0) {
             Some((_, w, at)) => {
                 self.island.day.weather = Some(*w);
                 self.weather_at = *at;
@@ -1884,14 +2030,82 @@ impl App {
         }
     }
 
+    /// The chosen city. Until there is one, a big city in this PC's time
+    /// zone, so that the sky is at least roughly right.
+    fn place(&self) -> crate::day::Place {
+        if let Some(p) = self.island.cfg.place() {
+            return p.clone();
+        }
+        let zone = util::local_zone();
+        let here = util::local_offset();
+        let all = &crate::day::CITIES;
+        all.iter().find(|c| c.tz == zone).or_else(|| all.iter().find(|c| c.std_offset == here)).unwrap_or(&all[0]).place()
+    }
+
+    /// A place from the search or from Windows, for the open list.
+    fn choose_place(&mut self, p: crate::day::Place) {
+        let en = self.island.en();
+        let name = p.name.clone();
+        if self.win.world_mode {
+            let list = &mut self.island.cfg.clocks;
+            if list.iter().any(|q| q.key == p.key) {
+            } else if list.len() < 3 {
+                list.push(p);
+            } else {
+                return self.flash(l(en, "Up to 3 cities; delete one first", "Maksimal 3 kota; hapus salah satu dulu"));
+            }
+            self.flash(&format!("{name} {}", l(en, "added to the world clock", "masuk ke jam dunia")));
+        } else {
+            self.island.cfg.add_place(p);
+            self.flash(&format!("{} {name}", l(en, "Weather and sun now follow", "Cuaca dan matahari kini mengikuti")));
+        }
+        self.win.query.clear();
+        self.win.found = sw::Found::Waiting;
+        self.win.scroll = 0;
+        self.places_changed();
+    }
+
+    fn places_changed(&mut self) {
+        self.save();
+        if self.win.world_mode { self.refresh_day() } else { self.city_changed() }
+        self.dirty = true;
+        self.refresh_window();
+    }
+
+    /// The typed name changed: search a moment later, not on every key.
+    fn query_changed(&mut self) {
+        self.win.found = sw::Found::Waiting;
+        self.win.scroll = 0;
+        unsafe { SetTimer(self.hwnd, TIMER_CITY, 350, None) };
+    }
+
+    fn search_places(&mut self) {
+        let q = self.win.query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let en = self.island.en();
+        self.spawn(move || {
+            let found = match crate::net::get_json(&crate::day::search_url(&q, en)) {
+                Ok(v) => {
+                    let mut list = crate::day::parse_places(&v);
+                    list.iter_mut().for_each(locate::set_zone);
+                    if list.is_empty() { sw::Found::None } else { sw::Found::Some(list) }
+                }
+                Err(_) => sw::Found::Offline,
+            };
+            Job::Places(q, found)
+        });
+    }
+
     fn fetch_weather(&mut self) {
         if !self.island.cfg.weather {
             return;
         }
         self.weather_at = clock();
-        let city = crate::day::city(&self.island.cfg.city);
-        let url = crate::day::weather_url(city);
-        let air = self.island.cfg.air_quality.then(|| crate::day::air_url(city));
+        let city = self.place();
+        let url = crate::day::weather_url(&city);
+        let air = self.island.cfg.air_quality.then(|| crate::day::air_url(&city));
         self.spawn(move || {
             let get = |url: &str| crate::net::get(url, &[("User-Agent", "Wisp")]).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
             let mut w = get(&url).and_then(|v| crate::day::parse_weather(&v));
@@ -2262,6 +2476,21 @@ impl App {
         let mut dirty = self.minute_tick();
         self.update_monitor();
         self.note_front();
+        dirty |= self.guard();
+        if !self.island.done.is_empty() {
+            // Being in the agent's window counts as having seen it.
+            let n = self.island.done.len();
+            let seen = |id: &String| self.done_windows.iter().any(|(d, w)| d == id && looking_at(*w));
+            self.island.done.retain(|d| !seen(&d.0));
+            dirty |= self.island.done.len() != n;
+            self.done_windows.retain(|(id, _)| self.island.done.iter().any(|d| d.0 == *id));
+        }
+        // Another app came to the front, maybe with topmost windows of its
+        // own: once per change is enough, and never a fight.
+        let top = unsafe { GetForegroundWindow() } as usize;
+        if self.visible && top != std::mem::replace(&mut self.seen_front, top) {
+            self.raise();
+        }
         let now = clock();
         if self.trim && !self.island.expanded && !self.island.animating() && self.settings.is_null() {
             self.trim = false;
@@ -2402,37 +2631,49 @@ impl App {
                 self.flash(l(en, "Checking…", "Mengecek…"));
             }
             WinAction::ShowIsland => {
-                self.away = false;
-                self.show(true);
+                self.bring_back();
                 self.island.expanded = true;
                 self.activate();
             }
             WinAction::ReplayTour => {
                 self.island.tour = Some(0);
-                self.away = false;
-                self.show(true);
+                self.bring_back();
             }
             WinAction::TransferToggle => {
                 let on = self.server.is_none();
                 self.set_transfer(on);
             }
-            WinAction::CityMode(world) => self.win.world_mode = world,
-            WinAction::City(k) => {
-                if self.win.world_mode {
-                    let list = &mut self.island.cfg.world_clocks;
-                    if let Some(i) = list.iter().position(|x| x == k) {
-                        list.remove(i);
-                    } else if list.len() < 3 {
-                        list.push(k.to_string());
-                    } else {
-                        self.flash(l(en, "Up to 3 cities; tap one to remove it", "Maksimal 3 kota; ketuk salah satu untuk menghapus"));
+            WinAction::CityMode(world) => {
+                self.win.world_mode = world;
+                self.win.scroll = 0;
+            }
+            WinAction::PlacePick(i) => {
+                if let sw::Found::Some(f) = &self.win.found {
+                    if let Some(p) = f.get(i).cloned() {
+                        self.choose_place(p);
                     }
-                    self.save();
-                    self.refresh_day();
+                }
+            }
+            WinAction::PlaceUse(k) => {
+                self.island.cfg.city = k;
+                self.places_changed();
+            }
+            WinAction::PlaceDelete(k) => {
+                if self.win.world_mode {
+                    self.island.cfg.clocks.retain(|p| p.key != k);
                 } else {
-                    self.island.cfg.city = k.to_string();
-                    self.save();
-                    self.city_changed();
+                    self.island.cfg.remove_place(&k);
+                }
+                self.win.scroll = 0;
+                self.places_changed();
+            }
+            WinAction::PlaceClear => {
+                self.win.query.clear();
+                self.query_changed();
+            }
+            WinAction::Locate => {
+                if !std::mem::replace(&mut self.win.locating, true) {
+                    self.spawn(move || Job::Located(locate::here(en)));
                 }
             }
             WinAction::Water(m) => {
@@ -2491,6 +2732,15 @@ impl App {
         }
         self.win.voice_ready = self.voice.ready(&self.island.cfg.voice_model);
         d
+    }
+
+    /// The text field of the open page.
+    fn field(&mut self) -> Option<&mut String> {
+        match self.win.page {
+            sw::Page::Todo => Some(&mut self.win.input),
+            sw::Page::Today => Some(&mut self.win.query),
+            _ => None,
+        }
     }
 
     fn add_typed_todo(&mut self) {
@@ -2686,6 +2936,11 @@ fn run_claude(args: &[String]) -> Result<(), String> {
     done(std::process::Command::new("cmd.exe").args(["/d", "/c"]).raw_arg(&line).creation_flags(0x0800_0000).output())
 }
 
+/// The person is in this window and at the PC.
+fn looking_at(window: usize) -> bool {
+    window != 0 && unsafe { GetForegroundWindow() } as usize == window && system::idle_for() < 60
+}
+
 /// True when version `a` is newer than `b` (numeric dotted compare).
 fn newer(a: &str, b: &str) -> bool {
     let p = |s: &str| s.split(['.', '-']).take(3).map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
@@ -2696,9 +2951,9 @@ fn run_deferred(d: Deferred) {
     let (hwnd, en) = with_app(|a| (if a.settings.is_null() { a.hwnd } else { a.settings }, a.island.en())).unwrap_or((std::ptr::null_mut(), false));
     match d {
         Deferred::TrayMenu => {
-            let (expanded, transfer) = with_app(|a| (a.visible, a.server.is_some())).unwrap_or((true, false));
+            let (shown, transfer) = with_app(|a| (a.visible && !a.manual_peek, a.server.is_some())).unwrap_or((true, false));
             let items = [
-                (1u32, l(en, "Show island", "Tampilkan island"), expanded),
+                (1u32, if shown { l(en, "Hide island", "Sembunyikan island") } else { l(en, "Show island", "Tampilkan island") }, false),
                 (2, l(en, "Settings…", "Pengaturan…"), false),
                 (3, l(en, "Phone transfer", "Transfer HP"), transfer),
                 (0, "", false),
@@ -2707,9 +2962,7 @@ fn run_deferred(d: Deferred) {
             let id = shell::popup(with_app(|a| a.hwnd).unwrap_or(hwnd), &items);
             match id {
                 1 => {
-                    with_app(|a| {
-                        a.toggle_island();
-                    });
+                    with_app(|a| if shown { a.hide_away() } else { a.bring_back() });
                 }
                 2 => open_settings_window(),
                 3 => {
@@ -2831,6 +3084,12 @@ fn lp_xy(l: LPARAM) -> (i32, i32) {
 }
 
 unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == taskbar_made() {
+        // Explorer started again and forgot every icon.
+        shell::tray_add(hwnd, APP_TRAY, "Wisp");
+        with_app(|a| a.dirty = true);
+        return 0;
+    }
     let mut deferred = None;
     let handled = match msg {
         WM_MOUSEMOVE => with_app(|a| {
@@ -2838,6 +3097,11 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 unsafe { TrackMouseEvent(&mut t) };
                 a.tracking = true;
+                // Touching the thin line brings the whole island back.
+                if std::mem::take(&mut a.manual_peek) {
+                    a.island.peek = false;
+                    a.dirty = true;
+                }
             }
             let (x, y) = lp_xy(lp);
             a.island.hover = Some((x as f32 / a.scale, y as f32 / a.scale));
@@ -2874,6 +3138,10 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             a.clip_tries = 6;
             unsafe { SetTimer(hwnd, TIMER_CLIP, 50, None) };
         }),
+        WM_TIMER if w == TIMER_CITY => {
+            unsafe { KillTimer(hwnd, TIMER_CITY) };
+            with_app(|a| a.search_places())
+        }
         WM_TIMER if w == TIMER_CLIP => {
             unsafe { KillTimer(hwnd, TIMER_CLIP) };
             with_app(|a| a.read_clipboard())
@@ -2987,9 +3255,8 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
             a.on_inbox();
             a.dirty = true;
         }),
-        APP_TOGGLE => with_app(|a| {
-            a.toggle_island();
-        }),
+        APP_TOGGLE => with_app(|a| a.toggle_island()),
+        APP_SHOW => with_app(|a| a.bring_back()),
         APP_QUIT => {
             unsafe { PostQuitMessage(0) };
             Some(())
@@ -3004,8 +3271,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                 deferred = Some(Deferred::TrayMenu);
             } else if event == WM_LBUTTONUP {
                 with_app(|a| {
-                    a.away = false;
-                    a.show(true);
+                    a.bring_back();
                     a.island.expanded = !a.island.expanded;
                     if a.island.expanded {
                         a.activate();
@@ -3057,13 +3323,17 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPARA
                         }
                     }
                 }
-                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => a.screen_changes_itself(),
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                    a.screen_changes_itself();
+                    a.dirty = true;
+                }
                 PBT_POWERSETTINGCHANGE => {
                     let data = unsafe { &*(lp as *const POWERBROADCAST_SETTING) };
                     let is = |g: &windows_sys::core::GUID| (g.data1, g.data2, g.data3, g.data4) == (data.PowerSetting.data1, data.PowerSetting.data2, data.PowerSetting.data3, data.PowerSetting.data4);
                     if is(&GUID_DISPLAY_STATE) {
                         // Off, on or dimmed.
                         a.screen_changes_itself();
+                        a.dirty = true;
                     } else if is(&GUID_BRIGHTNESS) && data.DataLength >= 4 {
                         let pct = unsafe { std::ptr::read_unaligned(data.Data.as_ptr() as *const u32) }.min(100) as u8;
                         if a.dimmer.news(pct, system::panel_brightness(), clock()) {
@@ -3167,7 +3437,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPA
         WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => {
             let kind = with_app(|a| {
                 let p = a.win.hover?;
-                if a.win.page == sw::Page::Todo && sw::in_input(p) {
+                if sw::in_input(a.win.page, p) {
                     return Some(IDC_IBEAM);
                 }
                 a.win_hits.iter().any(|(h, _)| p.0 >= h.x && p.0 <= h.x + h.w && p.1 >= h.y && p.1 <= h.y + h.h).then_some(IDC_HAND)
@@ -3205,10 +3475,10 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPA
         }
         WM_KEYDOWN if matches!(w as u16, VK_ESCAPE | VK_UP | VK_DOWN) => {
             let close = with_app(|a| {
-                let todo = a.win.page == sw::Page::Todo;
+                let typing = a.field().is_some_and(|f| !f.is_empty());
                 match w as u16 {
                     // The first Esc clears what is being typed.
-                    VK_ESCAPE => return !(todo && !a.win.input.is_empty()),
+                    VK_ESCAPE => return !typing,
                     k => {
                         let i = sw::PAGES.iter().position(|p| *p == a.win.page).unwrap_or(0);
                         let n = sw::PAGES.len();
@@ -3228,7 +3498,19 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPA
         WM_MOUSEWHEEL => {
             with_app(|a| {
                 let up = ((w >> 16) & 0xFFFF) as i16 > 0;
-                let max = if a.win.page == sw::Page::Todo { a.win.todos.len().saturating_sub(sw::TODO_ROWS) } else { 0 };
+                let max = match a.win.page {
+                    sw::Page::Todo => a.win.todos.len().saturating_sub(sw::TODO_ROWS),
+                    sw::Page::Today => {
+                        let n = match &a.win.found {
+                            sw::Found::Some(f) if !a.win.query.trim().is_empty() => f.len(),
+                            _ if !a.win.query.trim().is_empty() => 0,
+                            _ if a.win.world_mode => a.island.cfg.clocks.len(),
+                            _ => a.island.cfg.places.len(),
+                        };
+                        n.saturating_sub(sw::PLACE_ROWS)
+                    }
+                    _ => 0,
+                };
                 a.win.scroll = if up { a.win.scroll.saturating_sub(1) } else { (a.win.scroll + 1).min(max) };
                 a.refresh_window();
             });
@@ -3243,30 +3525,34 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, w: WPARAM, lp: LPA
         }
         WM_CHAR => {
             let typed = with_app(|a| {
-                if a.win.page != sw::Page::Todo {
-                    return false;
-                }
-                a.win.focus_at = None;
+                let page = a.win.page;
+                let limit = if page == sw::Page::Todo { 120 } else { 60 };
+                let Some(field) = a.field() else { return false };
+                let before = field.clone();
                 match w as u32 {
                     8 => {
-                        a.win.input.pop();
+                        field.pop();
                     }
-                    13 => a.add_typed_todo(),
+                    13 if page == sw::Page::Todo => a.add_typed_todo(),
+                    // Enter takes the first place that was found.
+                    13 => deferred = a.win_action(WinAction::PlacePick(0)),
                     22 => {
                         // Ctrl+V, on one line.
                         let t = util::clipboard_text(hwnd).unwrap_or_default();
-                        let room = 120usize.saturating_sub(a.win.input.chars().count());
-                        a.win.input.extend(t.trim().chars().map(|c| if c.is_control() { ' ' } else { c }).take(room));
+                        let room = limit - field.chars().count().min(limit);
+                        field.extend(t.trim().chars().map(|c| if c.is_control() { ' ' } else { c }).take(room));
                     }
-                    27 => a.win.input.clear(),
+                    27 => field.clear(),
                     c if c >= 32 => {
-                        if let Some(ch) = char::from_u32(c) {
-                            if a.win.input.chars().count() < 120 {
-                                a.win.input.push(ch);
-                            }
+                        if let Some(ch) = char::from_u32(c).filter(|_| field.chars().count() < limit) {
+                            field.push(ch);
                         }
                     }
                     _ => {}
+                }
+                a.win.focus_at = None;
+                if page == sw::Page::Today && a.win.query != before && w != 13 {
+                    a.query_changed();
                 }
                 true
             })

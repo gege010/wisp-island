@@ -11,6 +11,7 @@ use crate::gfx::{Canvas, Color, rect_contains};
 use crate::icons::{self, Icon};
 use crate::island::model::{Action, Hit, Setting, l, Voice};
 use crate::text::{Align, Text, Weight};
+use crate::day::Place;
 use crate::theme::WHITE;
 
 pub const W: f32 = 900.0;
@@ -22,6 +23,8 @@ const ROW: f32 = 50.0;
 const TOP: f32 = 94.0;
 /// To-dos shown at once; the wheel scrolls to the others.
 pub const TODO_ROWS: usize = 9;
+/// Cities shown at once on the Today page.
+pub const PLACE_ROWS: usize = 4;
 
 pub struct Palette {
     pub side: Color,
@@ -93,8 +96,12 @@ static DARK: Palette = Palette {
 };
 
 /// Whether a point is in the To-do page's text field.
-pub fn in_input(p: (f32, f32)) -> bool {
-    rect_contains(SIDE + 32.0, TOP, W - SIDE - 64.0 - 230.0, 40.0, p)
+pub fn in_input(page: Page, p: (f32, f32)) -> bool {
+    match page {
+        Page::Todo => rect_contains(SIDE + 32.0, TOP, W - SIDE - 64.0 - 230.0, 40.0, p),
+        Page::Today => rect_contains(SIDE + 32.0, TOP + 2.0 * ROW + 56.0, W - SIDE - 64.0 - 200.0, 40.0, p),
+        _ => false,
+    }
 }
 
 pub fn palette(dark: bool) -> &'static Palette {
@@ -149,7 +156,12 @@ pub enum WinAction {
     ShowIsland,
     ReplayTour,
     TransferToggle,
-    City(&'static str),
+    /// A place of the search result.
+    PlacePick(usize),
+    PlaceUse(String),
+    PlaceDelete(String),
+    PlaceClear,
+    Locate,
     CityMode(bool),
     Water(u32),
     Eye(u32),
@@ -163,6 +175,16 @@ pub enum WinAction {
     InstallUpdate,
     AgentConnect(crate::agents::Kind),
     AgentDisconnect(crate::agents::Kind),
+}
+
+/// What the city search found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Found {
+    #[default]
+    Waiting,
+    None,
+    Offline,
+    Some(Vec<Place>),
 }
 
 pub struct WinState {
@@ -198,6 +220,11 @@ pub struct WinState {
     pub scroll: usize,
     /// The Today page edits the world clock instead of your city.
     pub world_mode: bool,
+    /// The city being typed on the Today page, and what was found for it.
+    pub query: String,
+    pub found: Found,
+    /// Windows is asked where this PC is.
+    pub locating: bool,
     pub todos: Vec<crate::day::Todo>,
     pub agents: Vec<crate::agents::Agent>,
     /// The agent being connected or disconnected right now.
@@ -233,6 +260,9 @@ impl Default for WinState {
             input_daily: false,
             scroll: 0,
             world_mode: false,
+            query: String::new(),
+            found: Found::Waiting,
+            locating: false,
             todos: Vec::new(),
             agents: Vec::new(),
             busy: None,
@@ -302,6 +332,13 @@ impl Ui<'_, '_> {
 
     fn hov(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
         self.hover.is_some_and(|p| rect_contains(x, y, w, h, p))
+    }
+
+    /// The end of a long text that is being typed.
+    fn tail(&mut self, text: &str, w: f32) -> String {
+        let mut it = text.chars();
+        while self.c.measure(it.as_str(), 13.5, Weight::Medium) > w && it.next().is_some() {}
+        it.as_str().to_string()
     }
 
     /// Where to draw a control: it gives way a little while it is pressed.
@@ -703,7 +740,7 @@ fn look(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
     ui.group(x, cy + 86.0, w, vec![
         row(l(en, "Size", "Ukuran"), l(en, "On top of the scale of the screen", "Di atas skala layar"), pick(280.0, &[(90, "90%"), (100, "100%"), (115, "115%"), (130, "130%")], c.size, WinAction::Size)),
         row(l(en, "Screen", "Layar"), l(en, "Where the island lives", "Tempat island tampil"), Ctl::Pick(sw_screens, screens)),
-        toggle(l(en, "Slim when a window is maximized", "Ramping saat jendela penuh"), l(en, "Shrinks to a thin line; double-click the island any time", "Mengecil jadi garis tipis; klik dua kali island kapan saja"), c.compact_when_maximized, Setting::Compact),
+        toggle(l(en, "Slim when a window is maximized", "Ramping saat jendela penuh"), l(en, "Shrinks to a thin line. Double-click does it any time, touching the line undoes it", "Mengecil jadi garis tipis. Klik dua kali kapan saja, sentuh garisnya untuk kembali"), c.compact_when_maximized, Setting::Compact),
         toggle(l(en, "Hide in fullscreen", "Sembunyi di layar penuh"), l(en, "Steps aside for games and videos; timers keep running", "Minggir saat game dan video; timer tetap jalan"), c.hide_in_fullscreen, Setting::HideFullscreen),
     ]);
 }
@@ -798,7 +835,7 @@ fn agent(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
         r.logo = Some(logo(kind, p, on));
         rows.push(r);
     }
-    rows.push(toggle(l(en, "Tell me when an agent is done", "Kabari saat agent selesai"), l(en, "Only for work that took longer than 15 seconds", "Hanya untuk pekerjaan yang lebih dari 15 detik"), c.agent_done, Setting::AgentDone));
+    rows.push(toggle(l(en, "Tell me when an agent is done", "Kabari saat agent selesai"), l(en, "Unless you are already in its window. A click opens it", "Kecuali jendelanya sedang kamu buka. Klik untuk membukanya"), c.agent_done, Setting::AgentDone));
     rows.push(row(l(en, "Warn me when a quota drops to", "Ingatkan saat sisa kuota"), "", pick(190.0, &[(10, "10%"), (15, "15%"), (25, "25%")], c.pulse_alert, WinAction::Alert)));
     let y = ui.group(x, y, w, rows);
 
@@ -913,22 +950,98 @@ fn today(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
         toggle(l(en, "Air quality", "Kualitas udara"), l(en, "The US air quality index on the Weather page", "Indeks kualitas udara AS di halaman Cuaca"), c.air_quality, Setting::AirQuality),
     ]);
     let cy = y + 14.0;
-    let modes = [(false, l(en, "Your city", "Kotamu")), (true, l(en, "World clock (up to 3)", "Jam dunia (maks. 3)"))];
+    let modes = [(false, l(en, "Your cities", "Kotamu")), (true, l(en, "World clock (up to 3)", "Jam dunia (maks. 3)"))];
     let Ctl::Pick(_, items) = pick(320.0, &modes, st.world_mode, WinAction::CityMode) else { return };
     ui.segmented(x, cy, 320.0, &items);
-    let cols = 4;
-    let cw = (w - 8.0 * (cols as f32 - 1.0)) / cols as f32;
-    for (i, city) in crate::day::CITIES.iter().enumerate() {
-        let bx = x + (i % cols) as f32 * (cw + 8.0);
-        let by = cy + 42.0 + (i / cols) as f32 * 36.0;
-        let on = if st.world_mode { c.world_clocks.iter().any(|k| k == city.key) } else { c.city == city.key };
-        let hov = ui.hov(bx, by, cw, 30.0);
-        ui.c.rect(bx, by, cw, 30.0, 10.0, if on { p.tint } else if hov { p.hover } else { p.card });
-        ui.c.stroke_rect(bx, by, cw, 30.0, 10.0, if on { 1.5 } else { 1.0 }, if on { p.accent } else { p.border });
-        ui.c.text(city.name, bx, by + 15.0, cw, 12.0, Weight::Semibold, if on { p.tint_ink } else { p.ink }, Align::Center);
-        ui.hit(bx, by, cw, 30.0, WinAction::City(city.key));
+    let saved = if st.world_mode { &c.clocks } else { &c.places };
+
+    // The search field: typing on this page always goes here.
+    let fy = cy + 42.0;
+    let lw = if st.world_mode { 0.0 } else { 146.0 };
+    let fw = w - if lw > 0.0 { lw + 10.0 } else { 0.0 };
+    ui.c.rect(x, fy, fw, 40.0, 12.0, p.card);
+    ui.c.stroke_rect(x, fy, fw, 40.0, 12.0, 1.5, p.accent);
+    icons::draw(ui.c, Icon::Search, x + 21.0, fy + 20.0, 14.0, p.muted);
+    if st.query.is_empty() {
+        ui.c.text(l(en, "Type a city or district, for example Malang", "Ketik kota atau kecamatan, misalnya Malang"), x + 41.0, fy + 20.0, fw - 56.0, 13.5, Weight::Regular, p.faint, Align::Left);
+        ui.c.rect(x + 38.0, fy + 11.0, 1.5, 18.0, 0.0, p.ink);
+    } else {
+        let shown = ui.tail(&st.query, fw - 90.0);
+        ui.c.text(&shown, x + 39.0, fy + 20.0, fw - 80.0, 13.5, Weight::Medium, p.ink, Align::Left);
+        let tw = ui.c.measure(&shown, 13.5, Weight::Medium);
+        ui.c.rect(x + 40.0 + tw, fy + 11.0, 1.5, 18.0, 0.0, p.ink);
+        let bx = x + fw - 36.0;
+        if ui.hov(bx, fy + 6.0, 28.0, 28.0) {
+            ui.c.rect(bx, fy + 6.0, 28.0, 28.0, 8.0, p.hover);
+        }
+        icons::draw(ui.c, Icon::Close, bx + 14.0, fy + 20.0, 11.0, p.muted);
+        ui.hit(bx, fy + 6.0, 28.0, 28.0, WinAction::PlaceClear);
     }
-    let ry = cy + 42.0 + crate::day::CITIES.len().div_ceil(cols) as f32 * 36.0 + 8.0;
+    if lw > 0.0 {
+        let label = if st.locating { l(en, "Looking…", "Mencari…") } else { l(en, "My location", "Lokasiku") };
+        ui.button(x + fw + 10.0, fy, lw, 40.0, label, Rank::Tinted, WinAction::Locate);
+    }
+
+    let ly = fy + 50.0;
+    let rh = 42.0;
+    let searching = !st.query.trim().is_empty();
+    let found: &[Place] = if let Found::Some(f) = &st.found { f } else { &[] };
+    let list: &[Place] = if searching { found } else { saved };
+    if list.is_empty() {
+        let (head, sub) = match (&st.found, searching) {
+            (Found::Offline, true) => (l(en, "The search did not answer", "Pencarian tidak menjawab"), l(en, "Check the internet, then type again.", "Cek internet, lalu ketik lagi.")),
+            (Found::None, true) => (l(en, "No place with this name", "Tidak ada tempat dengan nama ini"), l(en, "Check the spelling, or try the nearest larger town.", "Cek ejaannya, atau coba kota terdekat yang lebih besar.")),
+            (_, true) => (l(en, "Searching…", "Mencari…"), ""),
+            _ if st.world_mode => (l(en, "No world clock yet", "Belum ada jam dunia"), l(en, "Search for a city above to add its time.", "Cari kota di atas untuk menambahkan jamnya.")),
+            _ => (l(en, "Where are you?", "Kamu di kota mana?"), l(en, "Weather, sunrise and sunset follow the city you choose.", "Cuaca, matahari terbit, dan terbenam mengikuti kota yang dipilih.")),
+        };
+        ui.card(x, ly, w, rh * PLACE_ROWS as f32);
+        let my = ly + rh * PLACE_ROWS as f32 / 2.0;
+        icons::draw(ui.c, if searching { Icon::Search } else { Icon::Place }, x + w / 2.0, my - 32.0, 22.0, p.accent);
+        ui.c.text(head, x, my, w, 14.0, Weight::Semibold, p.ink, Align::Center);
+        ui.c.text(sub, x, my + 22.0, w, 12.0, Weight::Regular, p.muted, Align::Center);
+    } else {
+        let from = st.scroll.min(list.len().saturating_sub(PLACE_ROWS));
+        let rows = (list.len() - from).min(PLACE_ROWS);
+        // Always the same height, so nothing jumps while typing.
+        ui.card(x, ly, w, PLACE_ROWS as f32 * rh);
+        for (i, place) in list.iter().enumerate().skip(from).take(rows) {
+            let ry = ly + (i - from) as f32 * rh;
+            let mid = ry + rh / 2.0;
+            let own = !searching;
+            let pick = searching || !st.world_mode;
+            let side = if own { 50.0 } else { 0.0 };
+            if pick && ui.hov(x, ry, w - side, rh) {
+                ui.c.rect(x + 4.0, ry + 3.0, w - side - 8.0, rh - 6.0, 10.0, p.hover);
+            }
+            if i > from {
+                ui.c.rect(x + 16.0, ry, w - 32.0, 1.0, 0.0, p.divider);
+            }
+            let on = own && !st.world_mode && place.key == c.city;
+            let mark = if on { Icon::Check } else if own { Icon::Place } else { Icon::Plus };
+            icons::draw(ui.c, mark, x + 24.0, mid, 13.0, if on || !own { p.accent } else { p.faint });
+            let nw = ui.c.measure(&place.name, 13.5, Weight::Semibold).min(230.0);
+            ui.c.text(&place.name, x + 44.0, mid, nw + 2.0, 13.5, Weight::Semibold, if on { p.accent } else { p.ink }, Align::Left);
+            ui.c.text(&place.region, x + 56.0 + nw, mid, w - side - nw - 72.0, 12.0, Weight::Regular, p.muted, Align::Left);
+            if pick {
+                ui.hit(x, ry, w - side, rh, if searching { WinAction::PlacePick(i) } else { WinAction::PlaceUse(place.key.clone()) });
+            }
+            if own {
+                let del = x + w - 42.0;
+                let dh = ui.hov(del, mid - 14.0, 28.0, 28.0);
+                if dh {
+                    ui.c.rect(del, mid - 14.0, 28.0, 28.0, 8.0, p.danger_bg);
+                }
+                icons::draw(ui.c, Icon::Trash, del + 14.0, mid, 13.0, if dh { p.danger } else { p.faint });
+                ui.hit(del, mid - 14.0, 28.0, 28.0, WinAction::PlaceDelete(place.key.clone()));
+            }
+        }
+        if list.len() > PLACE_ROWS {
+            let text = format!("{}–{} {} {} · {}", from + 1, from + rows, l(en, "of", "dari"), list.len(), l(en, "scroll for more", "gulir untuk lainnya"));
+            ui.c.text(&text, x + 330.0, cy + 16.0, w - 334.0, 12.0, Weight::Medium, p.muted, Align::Right);
+        }
+    }
+    let ry = ly + rh * PLACE_ROWS as f32 + 14.0;
     let off = l(en, "Off", "Mati");
     ui.group(x, ry, w, vec![
         row(l(en, "Drink water", "Minum air"), l(en, "Reminds you until you reach your glasses", "Mengingatkan sampai target gelas tercapai"), pick(240.0, &[(0, off), (30, "30m"), (60, "60m"), (90, "90m")], c.water_minutes, WinAction::Water)),
@@ -947,13 +1060,7 @@ fn todo(ui: &mut Ui, c: &Settings, st: &WinState, x: f32, w: f32) {
         ui.c.text(l(en, "09:30 Call the clinic", "09:30 Telepon klinik"), x + 18.0, y + 20.0, iw - 32.0, 13.5, Weight::Regular, p.faint, Align::Left);
         ui.c.rect(x + 15.0, y + 11.0, 1.5, 18.0, 0.0, p.ink);
     } else {
-        // Keep the end of long text visible.
-        let mut shown: &str = &st.input;
-        while ui.c.measure(shown, 13.5, Weight::Medium) > iw - 40.0 {
-            let mut it = shown.chars();
-            it.next();
-            shown = it.as_str();
-        }
+        let shown = &ui.tail(&st.input, iw - 40.0);
         ui.c.text(shown, x + 16.0, y + 20.0, iw - 32.0, 13.5, Weight::Medium, p.ink, Align::Left);
         let cw = ui.c.measure(shown, 13.5, Weight::Medium);
         ui.c.rect(x + 17.0 + cw, y + 11.0, 1.5, 18.0, 0.0, p.ink);
@@ -1032,6 +1139,18 @@ pub fn preview(dir: &Path, text: &mut Text) -> std::io::Result<()> {
     for (lang, dark) in [("id", false), ("en", true)] {
         let cfg = Settings { language: lang.into(), autostart: true, ..Settings::default() };
         st.dark = dark;
+        let mut cfg = cfg;
+        for (name, region, lat, lon) in [("Jakarta", "Indonesia", -6.2, 106.8), ("Malang", "Kotamadya Malang, Jawa Timur, Indonesia", -7.98, 112.63)] {
+            cfg.add_place(Place::new(name.into(), region.into(), lat, lon, String::new()));
+        }
+        if dark {
+            st.query = "Sleman".into();
+            st.found = Found::Some(["Yogyakarta", "Kabupaten Indramayu, Jawa Barat", "Kabupaten Pamekasan, Jawa Timur"].iter().map(|r| Place::new("Sleman".into(), format!("{r}, Indonesia"), 1.0, r.len() as f64, String::new())).collect());
+        } else {
+            st.page = Page::Today;
+            let (pm, _) = render(&Settings { language: lang.into(), ..Settings::default() }, &st, text, 1.5);
+            std::fs::write(dir.join("3x-window-today-empty.png"), crate::png::encode_pixmap(&pm))?;
+        }
         for (i, page) in PAGES.iter().enumerate() {
             st.page = *page;
             let (pm, _) = render(&cfg, &st, text, 1.5);
@@ -1058,6 +1177,12 @@ mod tests {
         for (lang, ready) in [("id", true), ("en", true), ("id", false), ("en", false)] {
             let cfg = Settings { language: lang.into(), voice: true, ..Settings::default() };
             st.voice_ready = ready;
+            let mut cfg = cfg;
+            for n in 0..9 {
+                cfg.add_place(Place::new("A place with a very long name indeed, in a far land".into(), "x".repeat(180), 1.0, n as f64, String::new()));
+            }
+            st.query = if ready { "W".repeat(80) } else { String::new() };
+            st.found = if lang == "id" { Found::Some(cfg.places.clone()) } else { Found::Offline };
             st.voice_key_taken = ready;
             st.voice_said = Some("Besok pagi kita rapat jam sembilan, jangan lupa bawa laptop dan catatan minggu lalu. ".repeat(2));
             for a in &mut st.agents {

@@ -70,7 +70,13 @@ pub struct Settings {
     pub update_check: bool,
     pub tour_done: bool,
     pub reduce_motion: bool,
+    /// The key of the chosen place in `places`.
     pub city: String,
+    /// The person's own cities. Empty until one is chosen.
+    pub places: Vec<crate::day::Place>,
+    /// Cities of the world clock.
+    pub clocks: Vec<crate::day::Place>,
+    /// World clock keys of versions before 0.7, turned into `clocks`.
     pub world_clocks: Vec<String>,
     pub weather: bool,
     pub water_minutes: u32,
@@ -135,6 +141,8 @@ impl Default for Settings {
             tour_done: false,
             reduce_motion: false,
             city: "jakarta".into(),
+            places: Vec::new(),
+            clocks: Vec::new(),
             world_clocks: vec!["london".into(), "new_york".into(), "tokyo".into()],
             weather: true,
             water_minutes: 0,
@@ -151,6 +159,30 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The chosen place, if there is one.
+    pub fn place(&self) -> Option<&crate::day::Place> {
+        self.places.iter().find(|p| p.key == self.city)
+    }
+
+    /// Adds a place and makes it the chosen one.
+    pub fn add_place(&mut self, p: crate::day::Place) {
+        self.city = p.key.clone();
+        if !self.places.iter().any(|q| q.key == p.key) {
+            // Full: the oldest one makes room.
+            if self.places.len() >= crate::day::MAX_PLACES {
+                self.places.remove(0);
+            }
+            self.places.push(p);
+        }
+    }
+
+    pub fn remove_place(&mut self, key: &str) {
+        self.places.retain(|p| p.key != key);
+        if self.city == key {
+            self.city = self.places.first().map_or("jakarta".into(), |p| p.key.clone());
+        }
+    }
+
     pub fn en(&self) -> bool {
         self.language == "en"
     }
@@ -175,15 +207,26 @@ impl Settings {
 
     /// Keeps values inside the ranges the UI offers.
     pub fn sanitize(&mut self) {
-        if !crate::day::CITIES.iter().any(|c| c.key == self.city) {
-            self.city = "jakarta".into();
+        let known = |k: &str| crate::day::CITIES.iter().find(|c| c.key == k).map(|c| c.place());
+        // Before 0.7 one of a few big cities was chosen. The first of them
+        // was only the default, so it does not count as a choice.
+        if self.places.is_empty() && self.city != "jakarta" {
+            self.places.extend(known(&self.city));
         }
-        let mut seen = Vec::new();
-        self.world_clocks.retain(|k| crate::day::CITIES.iter().any(|c| c.key == k) && !seen.contains(k) && {
-            seen.push(k.clone());
-            true
-        });
-        self.world_clocks.truncate(3);
+        for k in std::mem::take(&mut self.world_clocks) {
+            self.clocks.extend(known(&k));
+        }
+        for (list, max) in [(&mut self.places, crate::day::MAX_PLACES), (&mut self.clocks, 3)] {
+            let mut seen = Vec::new();
+            list.retain(|p| p.valid() && !seen.contains(&p.key) && {
+                seen.push(p.key.clone());
+                true
+            });
+            list.truncate(max);
+        }
+        if !self.places.iter().any(|p| p.key == self.city) {
+            self.city = self.places.first().map_or("jakarta".into(), |p| p.key.clone());
+        }
         if !matches!(self.water_minutes, 0 | 30 | 45 | 60 | 90) {
             self.water_minutes = 0;
         }
@@ -295,7 +338,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wisp-cfg-{}", std::process::id()));
         let mut s = Settings { language: "en".into(), focus_minutes: 45, ..Settings::default() };
         s.save(&dir).unwrap();
-        assert_eq!(Settings::load(&dir), s);
+        let read = Settings::load(&dir);
+        s.sanitize();
+        assert_eq!(read, s);
+        assert_eq!(read.clocks.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["london", "new_york", "tokyo"]);
+        // A city chosen before 0.7 stays; an empty world clock stays empty.
+        std::fs::write(Settings::path(&dir), br#"{"city":"tokyo","world_clocks":[]}"#).unwrap();
+        let old = Settings::load(&dir);
+        assert_eq!((old.place().unwrap().name.as_str(), old.clocks.len()), ("Tokyo", 0));
+        old.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), old);
         std::fs::write(Settings::path(&dir), br#"{"language":"xx","focus_minutes":999,"monitor":"evil","pulse_watch":9}"#).unwrap();
         let t = Settings::load(&dir);
         assert_eq!(t.language, "id");

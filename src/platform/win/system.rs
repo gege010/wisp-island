@@ -117,6 +117,80 @@ pub fn agent_alive(pid: u32) -> bool {
     }
 }
 
+/// The window an agent runs in: its own, or that of the terminal, editor or
+/// app that started it. Without a process number any Codex will do.
+pub fn agent_window(pid: u32) -> Option<HWND> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut all: Vec<(u32, u32, String)> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut e);
+        while more != 0 {
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+            all.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..n]).to_ascii_lowercase()));
+            more = Process32NextW(snap, &mut e);
+        }
+        windows_sys::Win32::Foundation::CloseHandle(snap);
+    }
+    let wins = main_windows();
+    let starts: Vec<u32> = if pid != 0 { vec![pid] } else { all.iter().filter(|p| p.2.starts_with("codex")).map(|p| p.0).collect() };
+    starts.into_iter().find_map(|mut at| {
+        for _ in 0..10 {
+            let (_, parent, name) = all.iter().find(|p| p.0 == at)?;
+            // The desktop itself starts everything; it is nobody's window.
+            if name == "explorer.exe" {
+                return None;
+            }
+            if let Some((_, h)) = wins.iter().find(|w| w.0 == at) {
+                return Some(*h);
+            }
+            at = *parent;
+        }
+        None
+    })
+}
+
+/// Visible top windows with a title, front to back, and their processes.
+fn main_windows() -> Vec<(u32, HWND)> {
+    unsafe extern "system" fn each(h: HWND, data: LPARAM) -> windows_sys::core::BOOL {
+        unsafe {
+            let own = GetWindow(h, GW_OWNER).is_null() && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0;
+            if own && IsWindowVisible(h) != 0 && GetWindowTextLengthW(h) > 0 {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, &mut pid);
+                (*(data as *mut Vec<(u32, HWND)>)).push((pid, h));
+            }
+        }
+        1
+    }
+    let mut list: Vec<(u32, HWND)> = Vec::new();
+    unsafe { EnumWindows(Some(each), &mut list as *mut _ as LPARAM) };
+    list
+}
+
+pub fn bring_forward(h: HWND) {
+    unsafe {
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        }
+        SetForegroundWindow(h);
+    }
+}
+
+/// Seconds since the last key press or mouse move.
+pub fn idle_for() -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    unsafe {
+        let mut i = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        if GetLastInputInfo(&mut i) == 0 { 0 } else { windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(i.dwTime) / 1000 }
+    }
+}
+
 /// Whether Windows apps are set to dark mode.
 pub fn apps_dark() -> bool {
     use windows_sys::Win32::System::Registry::*;
@@ -244,6 +318,12 @@ pub fn front_state(own: &[HWND], monitor: &RECT) -> Front {
         }
         let mut r: RECT = std::mem::zeroed();
         GetWindowRect(fg, &mut r);
+        // A click-through overlay or a window nobody sees covers nothing.
+        let mut cloaked = 0u32;
+        windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(fg, windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as *mut _, 4);
+        if cloaked != 0 || IsWindowVisible(fg) == 0 || GetWindowLongW(fg, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT != 0 {
+            return Front::Normal;
+        }
         let covers = r.left <= monitor.left && r.top <= monitor.top && r.right >= monitor.right && r.bottom >= monitor.bottom;
         if covers && GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION != WS_CAPTION {
             return Front::Fullscreen;

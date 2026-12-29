@@ -14,11 +14,13 @@ pub struct Layered {
     bits: *mut u8,
     w: i32,
     h: i32,
+    /// The last frame did not reach the screen.
+    pub failed: std::cell::Cell<bool>,
 }
 
 impl Layered {
     pub fn new() -> Self {
-        Self { dc: std::ptr::null_mut(), bmp: std::ptr::null_mut(), old: std::ptr::null_mut(), bits: std::ptr::null_mut(), w: 0, h: 0 }
+        Self { dc: std::ptr::null_mut(), bmp: std::ptr::null_mut(), old: std::ptr::null_mut(), bits: std::ptr::null_mut(), w: 0, h: 0, failed: Default::default() }
     }
 
     /// An empty frame of exactly this size. The bitmap is replaced only when
@@ -28,6 +30,7 @@ impl Layered {
             self.release();
             if !self.create(w as i32, h as i32) {
                 self.release();
+                self.failed.set(true);
                 return None;
             }
         }
@@ -91,7 +94,8 @@ impl Layered {
             let size = SIZE { cx: self.w, cy: self.h };
             let origin = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-            UpdateLayeredWindow(hwnd, std::ptr::null_mut(), &dst, &size, self.dc, &origin, 0, &blend, ULW_ALPHA);
+            let ok = UpdateLayeredWindow(hwnd, std::ptr::null_mut(), &dst, &size, self.dc, &origin, 0, &blend, ULW_ALPHA);
+            self.failed.set(ok == 0);
         }
     }
 }

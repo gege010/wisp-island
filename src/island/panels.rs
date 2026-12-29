@@ -86,7 +86,7 @@ fn hint(a: &Action, m: &Island) -> Option<&'static str> {
         Action::Tab(Tab::Transfer) => l(en, "Shelf and phone", "Rak dan HP"),
         Action::Tab(Tab::Clip) => l(en, "Clipboard (Alt+Shift+V)", "Clipboard (Alt+Shift+V)"),
         Action::Tab(Tab::Focus) => l(en, "Timer and alarm", "Timer dan alarm"),
-        Action::Tab(Tab::Agent) => "Agent Pulse",
+        Action::Tab(Tab::Agent) => "Agent",
         Action::Tab(Tab::Controls) => l(en, "System", "Sistem"),
         Action::Tab(Tab::Settings) => l(en, "Settings", "Pengaturan"),
         Action::Collapse => l(en, "Close (Esc)", "Tutup (Esc)"),
@@ -103,6 +103,7 @@ fn hint(a: &Action, m: &Island) -> Option<&'static str> {
         Action::WaterAdd => l(en, "Add a glass", "Tambah segelas"),
         Action::CityStep(d) if *d < 0 => l(en, "Previous city", "Kota sebelumnya"),
         Action::CityStep(_) => l(en, "Next city", "Kota berikutnya"),
+        Action::CityEdit => l(en, "Choose your city", "Pilih kotamu"),
         Action::AlarmDelete(_) => l(en, "Delete", "Hapus"),
         Action::TransferOpenFile(id) if m.transfer.items.iter().any(|i| i.id == *id && i.note) => l(en, "Copy the note", "Salin catatan"),
         Action::TransferOpenFile(_) => l(en, "Show in folder", "Tampilkan di folder"),
@@ -324,7 +325,7 @@ fn inbox(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     if m.inbox.is_empty() {
         icons::draw(ui.c, Icon::Bell, x + w / 2.0, y + h / 2.0 - 10.0, 28.0, a(TEXT_3));
         ui.c.text(l(en, "You're all caught up", "Semua sudah terbaca"), x, y + h / 2.0 + 26.0, w, 14.0, Weight::Bold, a(TEXT), Align::Center);
-        ui.c.text(l(en, "Files, notes, agent messages and alerts land here.", "File, catatan, pesan agent, dan peringatan muncul di sini."), x, y + h / 2.0 + 48.0, w, 12.0, Weight::Medium, a(TEXT_2), Align::Center);
+        ui.c.text(l(en, "Files, notes, reminders and alerts land here.", "File, catatan, pengingat, dan peringatan muncul di sini."), x, y + h / 2.0 + 48.0, w, 12.0, Weight::Medium, a(TEXT_2), Align::Center);
         return;
     }
     ui.button(x + w - 140.0, y - 52.0 * live as f32 + 18.0, 86.0, 28.0, l(en, "Clear", "Bersihkan"), Style::Quiet, Action::InboxClear);
@@ -337,6 +338,7 @@ fn inbox(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
         let ry = y + 62.0 + row * i as f32;
         let act = match n.go {
             _ if n.file.is_some() => Action::RevealNotice(from + i),
+            Some(Tab::Agent) => Action::AgentPage(1),
             Some(t) => Action::Tab(t),
             None => Action::CopyNotice(from + i),
         };
@@ -746,10 +748,70 @@ fn focus(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
 
 fn agent(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let en = m.en();
+    title(ui, "Agent", x, y, alpha);
+    let page = m.agent_page;
+    ui.segmented(x + w - 230.0, y + 17.0, 178.0, 30.0, &[(l(en, "Sessions", "Sesi"), page == 0, Action::AgentPage(0)), (l(en, "Quota", "Kuota"), page != 0, Action::AgentPage(1))]);
+    if page == 0 { sessions(ui, m, x, y, w, h, alpha) } else { quota(ui, m, x, y, w, h, alpha) }
+}
+
+/// Every open agent session. A click goes to its window.
+fn sessions(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let en = m.en();
+    let a = |c: Color| with_alpha(c, alpha);
+    let rows = m.agent_rows();
+    if rows.is_empty() {
+        icons::draw(ui.c, Icon::Pulse, x + w / 2.0, y + h / 2.0 - 10.0, 28.0, a(TEXT_3));
+        ui.c.text(l(en, "No agent is open", "Tidak ada agent yang terbuka"), x, y + h / 2.0 + 26.0, w, 14.0, Weight::Bold, a(TEXT), Align::Center);
+        ui.c.text(l(en, "Claude Code and Codex sessions appear here by themselves.", "Sesi Claude Code dan Codex muncul di sini dengan sendirinya."), x, y + h / 2.0 + 48.0, w, 12.0, Weight::Medium, a(TEXT_2), Align::Center);
+        return;
+    }
+    const ROW: f32 = 60.0;
+    let fit = super::model::AGENT_ROWS;
+    let from = m.first_row(rows.len(), fit);
+    scrollbar(ui, x + w + 7.0, y + 66.0, ROW * fit as f32 - 8.0, rows.len(), fit, from, alpha);
+    let now = crate::pulse::now();
+    let when = |s: u64| crate::pulse::span_in(s.max(60), en);
+    for (i, (s, state)) in rows.iter().skip(from).take(fit).enumerate() {
+        let ry = y + 62.0 + ROW * i as f32;
+        let (rx, rw, rh) = (x - 8.0, w + 10.0, ROW - 6.0);
+        let hov = ui.hovered(rx, ry, rw, rh);
+        let since = now.saturating_sub(s.since);
+        let (col, text) = match state {
+            AgentState::Waiting => (AMBER, l(en, "Needs your answer", "Butuh jawabanmu").to_string()),
+            AgentState::Done(took) => (MINT, format!("{} {}", l(en, "Done in", "Selesai dalam"), when(*took))),
+            AgentState::Working => (BLUE, format!("{} · {}", l(en, "Working", "Bekerja"), when(since))),
+            AgentState::Idle => (TEXT_3, format!("{} · {}", l(en, "Idle", "Diam"), when(since))),
+        };
+        let news = matches!(state, AgentState::Waiting | AgentState::Done(_));
+        // What has news stands out; the rest stays quiet.
+        if news {
+            ui.c.rect(rx, ry, rw, rh, 16.0, a(with_alpha(col, if hov { 0.20 } else { 0.12 })));
+        } else if hov {
+            ui.c.rect(rx, ry, rw, rh, 16.0, a(SURFACE));
+        }
+        let kind = if s.slot == crate::live::CODEX { ToastKind::Codex } else { ToastKind::Claude };
+        let dim = if *state == AgentState::Idle && !hov { alpha * 0.55 } else { alpha };
+        super::render::badge(ui, kind, x, ry + 9.0, 36.0, dim);
+        let strong = news || hov;
+        let room = w - 60.0 - if strong { 74.0 } else { 0.0 };
+        ui.c.text(&s.name, x + 48.0, ry + 18.0, room, 13.5, Weight::Semibold, with_alpha(TEXT, dim), Align::Left);
+        ui.c.circle(x + 51.5, ry + 37.0, 3.0, a(col));
+        ui.c.text(&text, x + 61.0, ry + 37.0, room - 13.0, 11.5, Weight::Semibold, a(if *state == AgentState::Idle { TEXT_3 } else { col }), Align::Left);
+        if strong {
+            let (bw, bx) = (66.0, x + w - 74.0);
+            ui.c.rect(bx, ry + 13.0, bw, 28.0, 14.0, a(if news { col } else { (255, 255, 255, 34) }));
+            ui.c.text(l(en, "Open", "Buka"), bx, ry + 27.0, bw, 12.0, Weight::Bold, a(if news { (10, 20, 18, 255) } else { TEXT }), Align::Center);
+        }
+        ui.hit(rx, ry, rw, rh, Action::AgentOpen(s.id.clone()));
+    }
+}
+
+/// How much of each agent's quota is left.
+fn quota(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
+    let en = m.en();
     let a = |c: Color| with_alpha(c, alpha);
     let now = crate::pulse::now();
     let snap = &m.pulse[m.pulse_source];
-    title(ui, "Agent Pulse", x, y, alpha);
     let fresh = snap.fresh(now);
     let age = now.saturating_sub(snap.updated_at);
     let src = m.pulse_source;
@@ -769,22 +831,21 @@ fn agent(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     } else {
         format!("{} {}", crate::pulse::span_in(age, en), l(en, "ago", "lalu"))
     };
-    ui.c.text(&status, x + w - 230.0, y + 32.0, 180.0, 11.5, Weight::Semibold, a(if on && fresh && !m.cfg.pulse_masked { MINT } else { TEXT_3 }), Align::Right);
     let seg: Vec<(&str, bool, Action)> = crate::pulse::SOURCES.iter().enumerate().map(|(i, s)| (*s, m.pulse_source == i, Action::PulseSource(i))).collect();
-    ui.segmented(x, y + 54.0, w, 32.0, &seg);
+    ui.segmented(x, y + 57.0, w, 32.0, &seg);
     for (i, kind) in [ToastKind::Codex, ToastKind::Claude].into_iter().enumerate() {
         let (icon, col) = super::render::look(kind);
         let sw = (w - 4.0) / 3.0;
         let tw = ui.c.measure(crate::pulse::SOURCES[i], 12.5, Weight::Semibold);
-        icons::draw(ui.c, icon, x + 2.0 + sw * (i as f32 + 0.5) - tw / 2.0 - 14.0, y + 70.0, 13.0, a(with_alpha(col, if i == src { 1.0 } else { 0.6 })));
+        icons::draw(ui.c, icon, x + 2.0 + sw * (i as f32 + 0.5) - tw / 2.0 - 14.0, y + 73.0, 13.0, a(with_alpha(col, if i == src { 1.0 } else { 0.6 })));
     }
     for (i, s) in m.pulse.iter().enumerate() {
         if !m.cfg.pulse_masked && s.low(now, m.cfg.pulse_alert) {
             let sw = (w - 4.0) / 3.0;
-            ui.c.circle(x + 2.0 + sw * (i as f32 + 1.0) - 12.0, y + 70.0, 3.0, a(AMBER));
+            ui.c.circle(x + 2.0 + sw * (i as f32 + 1.0) - 12.0, y + 73.0, 3.0, a(AMBER));
         }
     }
-    let area_y = y + 98.0;
+    let area_y = y + 100.0;
     let area_h = h - 98.0 - 98.0;
     if !on || m.cfg.pulse_masked || snap.is_empty() {
         let (head, body) = if !on {
@@ -842,28 +903,12 @@ fn agent(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
             ui.bar(x + 16.0, top + card_h - if compact { 11.0 } else { 18.0 }, w - 32.0, bh, if expired { 0.0 } else { win.left as f32 / 100.0 }, a(col), marker);
         }
     }
-    // What the agent is doing now, or why its quota could not be read.
+    // How old the numbers are, or why they could not be read.
     let ny = y + h - 78.0;
-    let mine: Vec<&crate::live::Session> = m.agents.iter().filter(|s| on && s.slot == src).collect();
     if on && !m.pulse_note[src].is_empty() {
         ui.c.text(&m.pulse_note[src], x, ny, w, 11.5, Weight::Medium, a(AMBER), Align::Left);
-    } else if let Some(s) = mine.first() {
-        let busy = mine.iter().filter(|s| s.busy).count();
-        let col = if s.busy { MINT } else { TEXT_3 };
-        ui.c.circle(x + 4.0, ny, 3.5, a(col));
-        let state = if s.busy { l(en, "Working", "Bekerja") } else { l(en, "Idle", "Diam") };
-        let sw = ui.label(state, x + 15.0, ny, 90.0, 11.5, Weight::Semibold, a(if s.busy { MINT } else { TEXT_2 }));
-        let more = match (busy, mine.len()) {
-            (_, 1) => String::new(),
-            (b, n) if b > 1 => format!("{b}/{n} {}", l(en, "working", "bekerja")),
-            (_, n) => format!("{n} {}", l(en, "sessions", "sesi")),
-        };
-        let mw = ui.c.measure(&more, 11.0, Weight::Medium);
-        ui.c.text(&s.name, x + 22.0 + sw, ny, w - 34.0 - sw - mw, 11.5, Weight::Medium, a(TEXT_2), Align::Left);
-        ui.c.text(&more, x + w - mw - 1.0, ny, mw + 1.0, 11.0, Weight::Medium, a(TEXT_3), Align::Right);
     } else {
-        let t = if src == 2 || !on { "" } else { l(en, "No open session", "Tidak ada sesi terbuka") };
-        ui.c.text(t, x, ny, w, 11.5, Weight::Medium, a(TEXT_3), Align::Left);
+        ui.c.text(&status, x, ny, w, 11.5, Weight::Semibold, a(if on && fresh && !m.cfg.pulse_masked { MINT } else { TEXT_3 }), Align::Left);
     }
     let by = y + h - 54.0;
     if !on {
@@ -1057,8 +1102,25 @@ fn no_weather(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, alpha: f32) {
 
 /// "‹ Jakarta ›": both ways through the cities, always in the same place.
 #[allow(clippy::too_many_arguments)]
-fn city_name(ui: &mut Ui, name: &str, x: f32, cy: f32, w: f32, alpha: f32) {
+fn city_name(ui: &mut Ui, m: &Island, x: f32, cy: f32, w: f32, alpha: f32) {
     const D: f32 = 28.0;
+    let (en, name) = (m.en(), m.day.city.as_str());
+    let own = !m.cfg.places.is_empty();
+    if m.cfg.places.len() < 2 {
+        // Nothing to step through: the whole pill leads to the choice.
+        let label = if own { name } else { l(en, "Choose city", "Pilih kota") };
+        let full = w + D * 2.0;
+        let tw = ui.c.measure(label, 12.5, Weight::Bold).min(full - 38.0);
+        let pw = tw + 40.0;
+        let hov = ui.hovered(x, cy - D / 2.0, pw, D);
+        let bg = if own { (10, 14, 24, if hov { 150 } else { 90 }) } else { (255, 255, 255, if hov { 255 } else { 232 }) };
+        let ink = if own { TEXT } else { (18, 22, 34, 255) };
+        ui.c.rect(x, cy - D / 2.0, pw, D, D / 2.0, with_alpha(bg, alpha));
+        icons::draw(ui.c, Icon::Place, x + 16.0, cy, 13.0, with_alpha(ink, alpha));
+        ui.c.text(label, x + 27.0, cy, tw + 2.0, 12.5, Weight::Bold, with_alpha(ink, alpha), Align::Left);
+        ui.hit(x, cy - D / 2.0, pw, D, Action::CityEdit);
+        return;
+    }
     ui.c.rect(x, cy - D / 2.0, w + D * 2.0, D, D / 2.0, with_alpha((10, 14, 24, 90), alpha));
     for (bx, icon, by) in [(x, Icon::Left, -1), (x + D + w, Icon::Right, 1)] {
         if ui.hovered(bx, cy - D / 2.0, D, D) {
@@ -1068,6 +1130,7 @@ fn city_name(ui: &mut Ui, name: &str, x: f32, cy: f32, w: f32, alpha: f32) {
         ui.hit(bx, cy - D / 2.0, D, D, Action::CityStep(by));
     }
     ui.c.text(name, x + D, cy, w, 12.5, Weight::Bold, with_alpha(TEXT, alpha), Align::Center);
+    ui.hit(x + D, cy - D / 2.0, w, D, Action::CityEdit);
 }
 
 /// Now, the next hours, and what it feels like outside.
@@ -1083,7 +1146,7 @@ fn weather(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, h: f32, alpha: f32) 
     let top = y + 62.0;
     super::sky::card(ui, m, x, top, w, 118.0, alpha, false);
     ui.c.rect(x, top, w, 118.0, 20.0, a((8, 10, 18, 84)));
-    city_name(ui, &m.day.city, x + 10.0, top + 24.0, 100.0, alpha);
+    city_name(ui, m, x + 10.0, top + 24.0, 100.0, alpha);
     ui.c.text_ex(&format!("{:.0}°", wx.temp), x + 18.0, top + 66.0, 130.0, 48.0, Weight::Heavy, -0.04, a(WHITE), Align::Left, None);
     super::sky::weather_icon(ui, wx.code, is_day((m.day.now_min / 60) as u8), x + w - 52.0, top + 44.0, 2.4, alpha);
     ui.c.text(crate::day::weather_word(wx.code, en), x + w - 200.0, top + 80.0, 180.0, 13.0, Weight::Semibold, a(TEXT), Align::Right);
@@ -1214,7 +1277,7 @@ fn day(ui: &mut Ui, m: &Island, x: f32, y: f32, w: f32, alpha: f32) {
         crate::day::Sun::AlwaysDown => l(en, "The sun stays down all day", "Matahari tidak terbit hari ini").to_string(),
     };
     ui.c.text(&line, x + 80.0, py + 86.0, w - 160.0, 12.5, Weight::Semibold, a(TEXT), Align::Center);
-    city_name(ui, &d.city, x + 8.0, py + 21.0, 82.0, alpha);
+    city_name(ui, m, x + 8.0, py + 21.0, 82.0, alpha);
     if let Some(wx) = d.weather.filter(|_| m.cfg.weather) {
         ui.c.text(&format!("{:.0}°  {}", wx.temp, crate::day::weather_word(wx.code, en)), x + w - 218.0, py + 20.0, 200.0, 12.5, Weight::Semibold, a(TEXT), Align::Right);
         ui.hit(x + w - 180.0, py + 4.0, 176.0, 32.0, Action::DayPage(2));

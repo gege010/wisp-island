@@ -186,8 +186,19 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
         Window { label: "Context".into(), left: 58, resets_at: None, session_only: true },
     ] };
     m.pulse_source = 1;
-    let live = |slot, id: &str, name: &str, busy| crate::live::Session { slot, id: id.into(), name: name.into(), busy, since: t };
-    m.agents = vec![live(1, "a", "Release checklist", true), live(1, "b", "docs", false), live(0, "c", "api-server", true)];
+    let live = |slot, id: &str, name: &str, busy| crate::live::Session { slot, id: id.into(), name: name.into(), busy, waiting: id == "d", pid: 0, since: t - 740 };
+    m.agents = vec![live(1, "a", "Release checklist", true), live(1, "b", "docs", false), live(0, "c", "api-server", true), live(1, "d", "Payment form", false)];
+    m.done = vec![("b".into(), 260)];
+    shot(&mut m, &mut text, dir, "21a-agent-sessions.png")?;
+    m.expanded = false;
+    for (name, waiting, done) in [("21c-bubble-waiting.png", true, true), ("21d-bubble-done.png", false, true), ("21e-bubble-working.png", false, false)] {
+        m.agents[3].waiting = waiting;
+        m.done.truncate(done as usize);
+        m.settle_bubbles();
+        shot(&mut m, &mut text, dir, name)?;
+    }
+    m.expanded = true;
+    m.agent_page = 1;
     shot(&mut m, &mut text, dir, "21-agent-pulse.png")?;
     m.cfg.claude_auto = false;
     shot(&mut m, &mut text, dir, "21b-agent-off.png")?;
@@ -195,7 +206,7 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     m.tab = Tab::Inbox;
     m.inbox = vec![
         Notice { at: t - 40, kind: ToastKind::File, title: "Photo from phone".into(), body: "IMG_2041.jpg saved to Downloads".into(), go: Some(Tab::Transfer), file: None, icon: None },
-        Notice { at: t - 600, kind: ToastKind::Claude, title: "Claude Code is done".into(), body: "Release checklist · 4m".into(), go: Some(Tab::Agent), file: None, icon: None },
+        Notice { at: t - 600, kind: ToastKind::Info, title: "Reminder".into(), body: "Send the slides to Rani".into(), go: Some(Tab::Today), file: None, icon: None },
         Notice { at: t - 4000, kind: ToastKind::Codex, title: "Codex quota low".into(), body: "7d window has 13% left".into(), go: Some(Tab::Agent), file: None, icon: None },
         Notice { at: t - 9000, kind: ToastKind::Done, title: "Focus done".into(), body: "Time for a short break".into(), go: Some(Tab::Focus), file: None, icon: None },
     ];
@@ -248,10 +259,11 @@ pub fn run(dir: &Path) -> std::io::Result<()> {
     shot(&mut m, &mut text, dir, "27-settings.png")?;
     m.tab = Tab::Today;
     let c = crate::day::city("jakarta");
+    m.cfg.add_place(crate::day::Place::new("Malang".into(), String::new(), -7.98, 112.63, String::new()));
     let todo = |id, title: &str, done, daily, at| crate::day::Todo { id, title: title.into(), done, daily, at };
     m.day = DayView {
-        city: c.name.into(),
-        sun: crate::day::sun_times(c, 2026, 12, 27, 420),
+        city: "Malang".into(),
+        sun: crate::day::sun_times(&c.place(), 2026, 12, 27, 420),
         now_min: 13 * 60 + 40,
         clocks: vec![("London".into(), "06:40".into(), -420), ("New York".into(), "01:40".into(), -720), ("Tokyo".into(), "15:40".into(), 120)],
         weather: Some(crate::day::Weather { temp: 31.0, rain_mm: 0.0, code: 2, ..Default::default() }),

@@ -159,6 +159,42 @@ pub fn zone_offset(key: &str) -> Option<i32> {
     None
 }
 
+/// "Asia/Jakarta" -> "SE Asia Standard Time", asked of Windows' own ICU,
+/// which is loaded only for this moment.
+pub fn windows_zone(iana: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    type Get = unsafe extern "C" fn(*const u16, i32, *mut u16, i32, *mut i32) -> i32;
+    let id: Vec<u16> = iana.encode_utf16().collect();
+    let mut out = [0u16; 128];
+    unsafe {
+        let lib = LoadLibraryExW(wide("icu.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if lib.is_null() {
+            return None;
+        }
+        let n = GetProcAddress(lib, c"ucal_getWindowsTimeZoneID".as_ptr() as *const u8).map(|f| {
+            let get: Get = std::mem::transmute(f);
+            let mut err = 0;
+            let n = get(id.as_ptr(), id.len() as i32, out.as_mut_ptr(), out.len() as i32, &mut err);
+            if err <= 0 { n } else { 0 }
+        });
+        FreeLibrary(lib);
+        let n = n.unwrap_or(0).clamp(0, out.len() as i32) as usize;
+        (n > 0).then(|| String::from_utf16_lossy(&out[..n]))
+    }
+}
+
+/// The time zone this PC is set to.
+pub fn local_zone() -> String {
+    use windows_sys::Win32::System::Time::*;
+    unsafe {
+        let mut z: DYNAMIC_TIME_ZONE_INFORMATION = std::mem::zeroed();
+        GetDynamicTimeZoneInformation(&mut z);
+        let n = z.TimeZoneKeyName.iter().position(|&c| c == 0).unwrap_or(z.TimeZoneKeyName.len());
+        String::from_utf16_lossy(&z.TimeZoneKeyName[..n])
+    }
+}
+
 /// The first day of the week in this Windows, 0 for Sunday.
 pub fn week_start() -> u32 {
     use windows_sys::Win32::Globalization::*;

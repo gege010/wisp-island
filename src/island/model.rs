@@ -193,6 +193,8 @@ pub struct Toast {
     /// The file a click shows in its folder.
     pub file: Option<std::path::PathBuf>,
     pub icon: Option<AppIcon>,
+    /// The agent session a click opens; empty for the list of them.
+    pub session: Option<String>,
 }
 
 impl Toast {
@@ -430,6 +432,10 @@ pub enum Action {
     Sleep,
     VoiceToggle,
     VoiceCancel,
+    /// Brings the window of an agent session to the front.
+    AgentOpen(String),
+    /// Sessions (0) or quotas (1).
+    AgentPage(u8),
     /// Copies the text of a message in the inbox.
     CopyNotice(usize),
     /// Shows the file of an inbox message in its folder.
@@ -448,8 +454,10 @@ pub enum Action {
     WaterSet(u8),
     TodoToggle(u64),
     TodoEdit,
-    /// The city after or before this one.
+    /// The next or previous one of the person's cities.
     CityStep(i32),
+    /// Choose cities in the settings window.
+    CityEdit,
     /// The page of the Focus section: timer or alarm.
     AlarmPage(bool),
     /// The time being set, by so many minutes.
@@ -496,6 +504,7 @@ pub enum Effect {
     RemoveShelfItem(String),
     CopyText(String),
     Reveal(std::path::PathBuf),
+    AgentOpen(String),
     OpenDownloads,
     PickFileForShelf,
     Hotspot,
@@ -523,6 +532,7 @@ pub enum Effect {
     TodoEdit,
     Weather,
     City,
+    CityEdit,
     AlarmSave,
 }
 
@@ -641,6 +651,10 @@ pub struct Island {
     pub pulse_syncing: [bool; 3],
     /// Open Codex and Claude Code sessions.
     pub agents: Vec<crate::live::Session>,
+    /// Sessions that finished and were not looked at since: id and how long
+    /// the work took in seconds.
+    pub done: Vec<(String, u64)>,
+    pub agent_page: u8,
     pub expanded: bool,
     pub tab: Tab,
     pub peek: bool,
@@ -703,6 +717,7 @@ pub fn l<'a>(en: bool, english: &'a str, indonesian: &'a str) -> &'a str {
 }
 
 /// Rows that fit in the lists of the open island.
+pub const AGENT_ROWS: usize = 5;
 pub const INBOX_ROWS: usize = 5;
 pub const CLIP_ROWS: usize = 6;
 pub const SHELF_ROWS: usize = 5;
@@ -745,6 +760,8 @@ impl Island {
             pulse_note: Default::default(),
             pulse_syncing: [false; 3],
             agents: Vec::new(),
+            done: Vec::new(),
+            agent_page: 0,
             expanded: false,
             tab: Tab::Music,
             peek: false,
@@ -890,7 +907,7 @@ impl Island {
             return [None; 2];
         }
         let copied = (self.now < self.copied_until).then_some(Compact::Copied);
-        let agent = (self.cfg.agent_bubble && !self.peek && self.agents.iter().any(|a| a.busy)).then_some(Compact::Agent);
+        let agent = (self.cfg.agent_bubble && !self.peek && self.agents.iter().any(|a| self.agent_state(a) != AgentState::Idle)).then_some(Compact::Agent);
         // A quota already says which agent it belongs to.
         let agent = agent.filter(|_| lead != Compact::Watch);
         let rest = self.going_on().into_iter().skip(1);
@@ -1216,7 +1233,7 @@ impl Island {
     }
 
     fn banner(&mut self, kind: ToastKind, title: &str, body: &str, go: Option<Tab>) {
-        let mut t = Toast { kind, title: title.into(), body: body.into(), until: 0.0, go, file: None, icon: None };
+        let mut t = Toast { kind, title: title.into(), body: body.into(), until: 0.0, go, file: None, icon: None, session: None };
         t.until = self.now + t.shown_for();
         if self.toast.as_ref().is_some_and(|t| t.until > self.now) {
             if self.toasts.len() < 5 {
@@ -1224,6 +1241,66 @@ impl Island {
             }
         } else {
             self.toast = Some(t);
+        }
+    }
+
+    pub fn agent_state(&self, s: &crate::live::Session) -> AgentState {
+        if s.waiting {
+            AgentState::Waiting
+        } else if s.busy {
+            AgentState::Working
+        } else if let Some((_, took)) = self.done.iter().find(|(id, _)| *id == s.id) {
+            AgentState::Done(*took)
+        } else {
+            AgentState::Idle
+        }
+    }
+
+    /// Every session, the ones that need the person first.
+    pub fn agent_rows(&self) -> Vec<(&crate::live::Session, AgentState)> {
+        let mut all: Vec<_> = self.agents.iter().map(|s| (s, self.agent_state(s))).collect();
+        all.sort_by_key(|(s, st)| (st.rank(), std::cmp::Reverse(s.since)));
+        all
+    }
+
+    /// An agent finished (`took` seconds) or asks something. It stays on the
+    /// island until it is looked at, and never piles up in the inbox.
+    pub fn agent_news(&mut self, s: &crate::live::Session, took: Option<u64>) {
+        let en = self.en();
+        if let Some(took) = took {
+            self.done.retain(|(id, _)| *id != s.id);
+            self.done.push((s.id.clone(), took));
+        }
+        if !self.cfg.notifications {
+            return;
+        }
+        let who = crate::pulse::SOURCES[s.slot];
+        // Several at once make one message, not a row of them.
+        if let Some(t) = self.toasts.iter_mut().find(|t| t.session.is_some()) {
+            t.title = l(en, "Agents have news", "Ada kabar dari beberapa agent").into();
+            t.body = l(en, "Click to see all of them", "Klik untuk melihat semuanya").into();
+            t.session = Some(String::new());
+            return;
+        }
+        let (title, body) = match took {
+            Some(took) => (format!("{who} {}", l(en, "is done", "selesai")), format!("{} · {}", s.name, crate::pulse::span_in(took, en))),
+            None => (format!("{who} {}", l(en, "needs you", "butuh jawabanmu")), s.name.clone()),
+        };
+        let queued = self.toasts.len();
+        self.banner(ToastKind::of(who), &title, &body, Some(Tab::Agent));
+        let t = if self.toasts.len() > queued { self.toasts.back_mut() } else { self.toast.as_mut() };
+        if let Some(t) = t.filter(|t| t.title == title) {
+            t.session = Some(s.id.clone());
+        }
+    }
+
+    /// What a click on the agent bubble does: straight to the one session
+    /// that has news, or to the list.
+    pub fn agent_click(&self) -> Action {
+        let mut news = self.agents.iter().filter(|s| matches!(self.agent_state(s), AgentState::Waiting | AgentState::Done(_)));
+        match (news.next(), news.next()) {
+            (Some(s), None) => Action::AgentOpen(s.id.clone()),
+            _ => Action::AgentPage(0),
         }
     }
 
@@ -1401,6 +1478,7 @@ impl Island {
             Tab::Transfer => (self.transfer.items.len(), if self.transfer.running { 3 } else { SHELF_ROWS }),
             Tab::Today if self.day_page == 0 => (self.day.todos.len(), 3),
             Tab::Focus if self.on_alarms => (self.alarms.len(), ALARM_ROWS),
+            Tab::Agent if self.agent_page == 0 => (self.agents.len(), AGENT_ROWS),
             _ => (0, 0),
         }
     }
@@ -1461,14 +1539,34 @@ impl Island {
                         fx.push(Effect::Reveal(f));
                         return fx;
                     }
-                    self.open(t.and_then(|t| t.go).unwrap_or(Tab::Inbox));
+                    if let Some(id) = t.as_ref().and_then(|t| t.session.clone()) {
+                        return self.handle(if id.is_empty() { Action::AgentPage(0) } else { Action::AgentOpen(id) });
+                    }
+                    let go = t.and_then(|t| t.go).unwrap_or(Tab::Inbox);
+                    self.open(go);
+                    // The other messages about agents are about quotas.
+                    if go == Tab::Agent {
+                        self.agent_page = 1;
+                    }
                 } else {
                     // The island opens on what it is showing.
+                    if self.compact() == Compact::Watch {
+                        self.agent_page = 1;
+                    }
                     let t = self.compact().tab().unwrap_or(self.tab);
                     self.open(t);
                 }
             }
             Action::Collapse => self.expanded = false,
+            Action::AgentPage(p) => {
+                self.agent_page = p.min(1);
+                self.open(Tab::Agent);
+            }
+            Action::AgentOpen(id) => {
+                self.done.retain(|(d, _)| *d != id);
+                self.expanded = false;
+                fx.push(Effect::AgentOpen(id));
+            }
             Action::Tab(t) => self.open(t),
             Action::PlayerNext => fx.push(Effect::MediaPlayer),
             Action::VolumeBar => {}
@@ -1751,12 +1849,15 @@ impl Island {
             }
             Action::TodoEdit => fx.push(Effect::TodoEdit),
             Action::CityStep(by) => {
-                let n = crate::day::CITIES.len() as i32;
-                let i = crate::day::CITIES.iter().position(|c| c.key == self.cfg.city).unwrap_or(0) as i32;
-                self.cfg.city = crate::day::CITIES[(i + by).rem_euclid(n) as usize].key.into();
-                fx.push(Effect::City);
-                fx.push(Effect::SaveSettings);
+                let list = &self.cfg.places;
+                if list.len() > 1 {
+                    let i = list.iter().position(|p| p.key == self.cfg.city).unwrap_or(0) as i32;
+                    self.cfg.city = list[(i + by).rem_euclid(list.len() as i32) as usize].key.clone();
+                    fx.push(Effect::City);
+                    fx.push(Effect::SaveSettings);
+                }
             }
+            Action::CityEdit => fx.push(Effect::CityEdit),
             Action::AlarmPage(on) => {
                 self.on_alarms = on;
                 self.scroll = 0;
@@ -1879,6 +1980,27 @@ impl Compact {
             Compact::Idle => Tab::Today,
             _ => return None,
         })
+    }
+}
+
+/// What an agent session means to the person right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentState {
+    Waiting,
+    /// Finished and not looked at yet, after so many seconds of work.
+    Done(u64),
+    Working,
+    Idle,
+}
+
+impl AgentState {
+    fn rank(self) -> u8 {
+        match self {
+            AgentState::Waiting => 0,
+            AgentState::Done(_) => 1,
+            AgentState::Working => 2,
+            AgentState::Idle => 3,
+        }
     }
 }
 
@@ -2071,8 +2193,40 @@ mod tests {
     }
 
     #[test]
+    fn agents_lead_somewhere() {
+        let mut i = island();
+        let s = |id: &str, busy, waiting| crate::live::Session { slot: 1, id: id.into(), name: id.into(), busy, waiting, pid: 0, since: 0 };
+        i.agents = vec![s("idle", false, false), s("a", false, false), s("b", true, false)];
+        let (inbox, unread) = (i.inbox.len(), i.unread);
+        let a = i.agents[1].clone();
+        i.agent_news(&a, Some(240));
+        assert_eq!((i.inbox.len(), i.unread), (inbox, unread), "the inbox stays free of it");
+        assert_eq!(i.agent_rows().iter().map(|r| r.0.id.as_str()).collect::<Vec<_>>(), ["a", "b", "idle"]);
+        // Two more while the first message shows become one.
+        i.tick(100.1);
+        for id in ["b", "idle"] {
+            i.agent_news(&s(id, false, false), Some(60));
+        }
+        assert_eq!((i.toasts.len(), i.toasts[0].session.as_deref()), (1, Some("")));
+        assert!(i.handle(Action::Expand).iter().any(|e| matches!(e, Effect::AgentOpen(id) if id == "a")));
+        assert!(!i.expanded && !i.done.iter().any(|d| d.0 == "a"));
+        i.toasts.clear();
+        i.agents = vec![s("a", false, false), s("b", false, true)];
+        i.done.clear();
+        assert_eq!(i.agent_click(), Action::AgentOpen("b".into()));
+        i.agents[1].waiting = false;
+        assert_eq!(i.agent_click(), Action::AgentPage(0));
+        assert_eq!(i.beside(), [None, None]);
+    }
+
+    #[test]
     fn cities_go_both_ways() {
         let mut i = island();
+        i.handle(Action::CityStep(1));
+        assert_eq!(i.cfg.city, "jakarta");
+        for k in ["seoul", "london", "tokyo"] {
+            i.cfg.add_place(crate::day::city(k).place());
+        }
         let first = i.cfg.city.clone();
         i.handle(Action::CityStep(1));
         assert_ne!(i.cfg.city, first);
@@ -2081,6 +2235,11 @@ mod tests {
         i.handle(Action::CityStep(-1));
         i.handle(Action::CityStep(1));
         assert_eq!(i.cfg.city, first);
+        i.cfg.remove_place("tokyo");
+        assert_eq!(i.cfg.place().unwrap().key, "seoul");
+        i.cfg.remove_place("london");
+        i.cfg.remove_place("seoul");
+        assert!(i.cfg.place().is_none());
     }
 
     #[test]
@@ -2124,7 +2283,7 @@ mod tests {
         i.copied_until = 101.5;
         assert_eq!((i.compact(), i.beside()[0]), (Compact::Idle, Some(Compact::Copied)));
         i.tick(102.0);
-        i.agents = vec![crate::live::Session { slot: 1, id: "a".into(), name: "x".into(), busy: true, since: 0 }];
+        i.agents = vec![crate::live::Session { slot: 1, id: "a".into(), name: "x".into(), busy: true, waiting: false, pid: 0, since: 0 }];
         assert_eq!(i.beside(), [Some(Compact::Agent), None]);
         i.cfg.agent_bubble = false;
         assert_eq!(i.beside(), [None; 2]);

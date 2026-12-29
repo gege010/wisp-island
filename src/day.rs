@@ -52,6 +52,100 @@ pub fn city(key: &str) -> &'static City {
     CITIES.iter().find(|c| c.key == key).unwrap_or(&CITIES[0])
 }
 
+/// A place the person chose: any city, town or district in the world.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Place {
+    pub key: String,
+    pub name: String,
+    /// "Kota Malang, Jawa Timur, Indonesia": tells places of one name apart.
+    pub region: String,
+    pub lat: f64,
+    pub lon: f64,
+    /// Windows time zone key.
+    pub tz: String,
+    pub std_offset: i32,
+}
+
+pub const MAX_PLACES: usize = 8;
+
+impl City {
+    pub fn place(&self) -> Place {
+        Place { key: self.key.into(), name: self.name.into(), region: String::new(), lat: self.lat, lon: self.lon, tz: self.tz.into(), std_offset: self.std_offset }
+    }
+}
+
+impl Place {
+    /// `tz` is an IANA name here; the host turns it into the Windows key.
+    pub fn new(name: String, region: String, lat: f64, lon: f64, tz: String) -> Place {
+        // Good enough until the time zone is known.
+        let std_offset = (lon / 15.0).round() as i32 * 60;
+        Place { key: format!("{lat:.3},{lon:.3}"), name, region, lat, lon, tz, std_offset }
+    }
+
+    pub fn valid(&self) -> bool {
+        (-90.0..=90.0).contains(&self.lat)
+            && (-180.0..=180.0).contains(&self.lon)
+            && !self.name.trim().is_empty()
+            && self.name.chars().count() <= 80
+            && self.region.chars().count() <= 200
+            && !self.key.is_empty()
+            && self.key.len() <= 40
+            && self.std_offset.abs() <= 14 * 60
+    }
+}
+
+pub fn search_url(query: &str, en: bool) -> String {
+    format!("https://geocoding-api.open-meteo.com/v1/search?name={}&count=10&language={}&format=json", crate::lyrics::percent_encode(query.trim()), if en { "en" } else { "id" })
+}
+
+/// "Kota Malang" and "Kabupaten Malang" without the kind of place.
+fn bare(s: &str) -> &str {
+    ["Kabupaten ", "Kotamadya ", "Kota "].iter().find_map(|p| s.strip_prefix(p)).unwrap_or(s)
+}
+
+pub fn parse_places(v: &serde_json::Value) -> Vec<Place> {
+    let mut out: Vec<Place> = Vec::new();
+    for r in v.get("results").and_then(|r| r.as_array()).into_iter().flatten() {
+        let s = |k: &str| r.get(k).and_then(|x| x.as_str()).unwrap_or("").trim();
+        let n = |k: &str| r.get(k).and_then(|x| x.as_f64());
+        let (Some(lat), Some(lon)) = (n("latitude"), n("longitude")) else { continue };
+        // Towns, districts and islands; no mountains, airports or hotels.
+        if !["PPL", "ADM", "ISL"].iter().any(|k| s("feature_code").starts_with(k)) {
+            continue;
+        }
+        let near = s("admin2");
+        // The list says "Kabupaten Malang" for the city of Malang; the region
+        // next to it tells which one it is.
+        let name = if [near, s("admin1")].iter().any(|a| bare(s("name")) == bare(a)) { bare(s("name")) } else { s("name") };
+        let mut region: Vec<&str> = Vec::new();
+        for part in [near, s("admin1"), s("country")] {
+            if !part.is_empty() && part != name && !region.contains(&part) {
+                region.push(part);
+            }
+        }
+        let p = Place::new(name.into(), region.join(", "), lat, lon, s("timezone").into());
+        if p.valid() && !out.iter().any(|o| o.name == p.name && o.region == p.region) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The name of a spot. Only a rounded position (about 1 km) leaves the PC.
+pub fn reverse_url(lat: f64, lon: f64, en: bool) -> String {
+    format!("https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={lat:.2}&longitude={lon:.2}&localityLanguage={}", if en { "en" } else { "id" })
+}
+
+/// City and region of a spot.
+pub fn parse_reverse(v: &serde_json::Value) -> Option<(String, String)> {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let (city, near, country) = (s("city"), s("locality"), s("countryName"));
+    let name = if city.is_empty() { near.clone() } else { city };
+    let region: Vec<String> = [near, country].into_iter().filter(|x| !x.is_empty() && *x != name).collect();
+    (!name.is_empty()).then(|| (name, region.join(", ")))
+}
+
 /// Days since 2000-01-01 12:00 UTC, at 0:00 UTC of a civil date.
 fn days_j2000(y: i32, m: u32, d: u32) -> f64 {
     let (y, m) = if m <= 2 { (y - 1, m + 12) } else { (y, m) };
@@ -73,7 +167,7 @@ pub enum Sun {
 }
 
 /// Sunrise and sunset for a city on a local date, with `offset` minutes from UTC.
-pub fn sun_times(c: &City, y: i32, m: u32, d: u32, offset: i32) -> Sun {
+pub fn sun_times(c: &Place, y: i32, m: u32, d: u32, offset: i32) -> Sun {
     let rad = std::f64::consts::PI / 180.0;
     let tz = offset as f64 / 60.0;
     let n = days_j2000(y, m, d) + (12.0 - tz) / 24.0;
@@ -330,7 +424,7 @@ pub fn air_word(aqi: u16, en: bool) -> (&'static str, usize) {
     (if en { e } else { d }, i)
 }
 
-pub fn air_url(c: &City) -> String {
+pub fn air_url(c: &Place) -> String {
     format!("https://air-quality-api.open-meteo.com/v1/air-quality?latitude={:.1}&longitude={:.1}&current=us_aqi,pm2_5", c.lat, c.lon)
 }
 
@@ -390,7 +484,7 @@ pub fn month_name(m: u32, en: bool) -> &'static str {
     if en { en_[i] } else { id[i] }
 }
 
-pub fn weather_url(c: &City) -> String {
+pub fn weather_url(c: &Place) -> String {
     format!("https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,precipitation,weather_code,apparent_temperature,relative_humidity_2m,wind_speed_10m&hourly=temperature_2m,weather_code,precipitation_probability&daily=temperature_2m_max,temperature_2m_min&forecast_days=2&timezone=auto", c.lat, c.lon)
 }
 
@@ -501,14 +595,37 @@ mod tests {
     }
 
     #[test]
+    fn places_from_the_search() {
+        let v = serde_json::json!({"results": [
+            {"name": "Kabupaten Malang", "latitude": -7.9797, "longitude": 112.6304, "feature_code": "PPL", "country_code": "ID", "timezone": "Asia/Jakarta", "country": "Indonesia", "admin1": "Jawa Timur", "admin2": "Kotamadya Malang"},
+            {"name": "Malang", "latitude": -6.47889, "longitude": 106.64167, "feature_code": "PPL", "country_code": "ID", "timezone": "Asia/Jakarta", "country": "Indonesia", "admin1": "Jawa Barat", "admin2": "Kabupaten Bogor"},
+            {"name": "Kota Kinabalu", "latitude": 5.97, "longitude": 116.07, "feature_code": "PPLA", "country_code": "MY", "timezone": "Asia/Kuching", "country": "Malaysia", "admin1": "Sabah"},
+            {"name": "Batu", "latitude": 6.9, "longitude": 39.7, "feature_code": "MT", "country_code": "ET"}, {"name": "no place"}]});
+        let p = parse_places(&v);
+        assert_eq!(p.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Malang", "Malang", "Kota Kinabalu"]);
+        assert_eq!(p[0].region, "Kotamadya Malang, Jawa Timur, Indonesia");
+        assert!(p[0].key != p[1].key && p.iter().all(Place::valid));
+        // Open-Meteo gives 05:13 and 17:49 for Malang on this day; the same
+        // evening ends 20 minutes later in Jakarta.
+        let Sun::Day { rise, set } = sun_times(&p[0], 2026, 12, 29, 420) else { panic!() };
+        assert!((rise - (5 * 60 + 13)).abs() <= 2 && (set - (17 * 60 + 49)).abs() <= 2, "{} {}", hhmm(rise), hhmm(set));
+        let ny = serde_json::json!({"results": [{"name": "Kota New York", "latitude": 40.7, "longitude": -74.0, "feature_code": "PPL", "country": "AS", "admin1": "New York"}]});
+        assert_eq!((parse_places(&ny)[0].name.as_str(), parse_places(&ny)[0].region.as_str()), ("New York", "AS"));
+        assert!(parse_places(&serde_json::json!({})).is_empty());
+        let r = serde_json::json!({"city": "Malang", "locality": "Klojen", "countryName": "Indonesia"});
+        assert_eq!(parse_reverse(&r), Some(("Malang".into(), "Klojen, Indonesia".into())));
+        assert_eq!(parse_reverse(&serde_json::json!({})), None);
+    }
+
+    #[test]
     fn sunrise_and_sunset() {
         // Reference values from the NOAA solar formulas, computed separately.
-        let Sun::Day { rise, set } = sun_times(city("jakarta"), 2026, 12, 27, 420) else { panic!() };
+        let Sun::Day { rise, set } = sun_times(&city("jakarta").place(), 2026, 12, 27, 420) else { panic!() };
         assert!((rise - (5 * 60 + 39)).abs() <= 2 && (set - (18 * 60 + 8)).abs() <= 2, "{} {}", hhmm(rise), hhmm(set));
         // London on midsummer, British Summer Time: about 04:43 and 21:21.
-        let Sun::Day { rise, set } = sun_times(city("london"), 2026, 6, 21, 60) else { panic!() };
+        let Sun::Day { rise, set } = sun_times(&city("london").place(), 2026, 6, 21, 60) else { panic!() };
         assert!((rise - (4 * 60 + 43)).abs() <= 3 && (set - (21 * 60 + 21)).abs() <= 3, "{} {}", hhmm(rise), hhmm(set));
-        let polar = City { key: "x", name: "x", lat: 78.2, lon: 15.6, tz: "", std_offset: 60 };
+        let polar = City { key: "x", name: "x", lat: 78.2, lon: 15.6, tz: "", std_offset: 60 }.place();
         assert_eq!(sun_times(&polar, 2026, 12, 21, 60), Sun::AlwaysDown);
         assert_eq!(sun_times(&polar, 2026, 6, 21, 120), Sun::AlwaysUp);
         assert_eq!((offset_label(-420), offset_label(330)), ("-7h".to_string(), "+5h 30m".to_string()));

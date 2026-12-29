@@ -30,7 +30,7 @@
 
 ![The resting island at sunrise, in the morning, in the rain, at sunset and at night](docs/day.png)
 
-The sun and moon stand where they really are over the city you choose. The light follows the hour, and clouds, rain and snow follow the weather. Rest the mouse on it for the date, the temperature and what comes next.
+The sun and moon stand where they really are over the city, town or district you choose, anywhere in the world. The light follows the hour, and clouds, rain and snow follow the weather. Rest the mouse on it for the date, the temperature and what comes next.
 
 ## One thing leads, the rest stay in sight
 
@@ -66,7 +66,7 @@ When several things happen at once, Wisp picks the one you need to read and keep
 
 ## Built for coding agents
 
-**Agent Pulse** shows how much Claude Code and Codex quota is left, which session is working, and a banner with the agent's logo when it is done. It needs no setup.
+Wisp lists every open Claude Code and Codex session, the ones that need you first. A small bubble turns from working to done, and one click brings that agent's window to the front. It stays quiet while you are already there, and nothing piles up in the inbox. **Quota** shows how much is left. It needs no setup.
 
 Agents can use Wisp too. Allow Claude Code, Codex, Gemini CLI, Cursor or Claude Desktop in **Settings → AI Agent**, and they get 8 MCP tools:
 
@@ -125,7 +125,7 @@ Pill or notch, 8 colours, 4 sizes, any monitor, English or Indonesian. Wisp can 
 | <kbd>↑</kbd> <kbd>↓</kbd> | Move between sections, or through the clipboard |
 | <kbd>Tab</kbd>, then <kbd>Enter</kbd> | Choose and press a button |
 | <kbd>Space</kbd> / <kbd>←</kbd> <kbd>→</kbd> | Pause / skip 5 seconds in the music panel |
-| <kbd>←</kbd> <kbd>→</kbd> | Previous or next city in Today, 5 minutes in the timer and alarm |
+| <kbd>←</kbd> <kbd>→</kbd> | Previous or next of your cities in Today, 5 minutes in the timer and alarm |
 | <kbd>Esc</kbd> | Close the panel, or cancel voice typing |
 
 <details>
@@ -151,7 +151,7 @@ wisp --uninstall             remove the installed copy
 
 ## Light by design
 
-Measured with 0.6.0 on a Windows 11 laptop with a 165 Hz screen. The same script runs on every build.
+Measured with 0.7.0 on a Windows 11 laptop with a 165 Hz screen. The same script runs on every build.
 
 | What | Measured |
 |---|---|
@@ -179,6 +179,8 @@ Clipboard history stays in memory and is gone after a restart. What you pin is e
 | [iTunes Search](https://performance-partners.apple.com/search-api) | Song title and artist | A player shares no cover; can be turned off |
 | Google Translate | Lyric text | Only with lyric translation on |
 | [Open-Meteo](https://open-meteo.com) | Coordinates of the city you chose | Weather and air quality every 30 minutes; each can be turned off |
+| Open-Meteo city search | The city name you type | Finds the place on the Today page of the settings |
+| [BigDataCloud](https://www.bigdatacloud.com) | Your position, rounded to about 1 km | The name of the place, only when you press "My location" |
 | GitHub, Hugging Face | A plain download request | One download of the voice engine and model |
 | GitHub | A plain web request | Checking for a new version; can be turned off |
 
